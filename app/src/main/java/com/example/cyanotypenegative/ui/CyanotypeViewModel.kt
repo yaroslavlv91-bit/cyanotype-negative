@@ -2,19 +2,19 @@ package com.example.cyanotypenegative.ui
 
 import android.app.Activity
 import android.app.Application
-import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.cyanotypenegative.model.MAX_EXPORT_PX
+import com.example.cyanotypenegative.model.InkMode
 import com.example.cyanotypenegative.model.MAX_PREVIEW_PX
 import com.example.cyanotypenegative.model.NegativeSettings
+import com.example.cyanotypenegative.model.PrintDpi
 import com.example.cyanotypenegative.model.PrintFormat
-import com.example.cyanotypenegative.model.UvInkProfile
 import com.example.cyanotypenegative.model.ViewMode
 import com.example.cyanotypenegative.print.NegativePrinter
 import com.example.cyanotypenegative.processing.ImageProcessor
 import com.example.cyanotypenegative.processing.MediaStoreSaver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -27,12 +27,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.max
 
 data class CyanotypeUiState(
     val hasImage: Boolean = false,
-    val previewBitmap: Bitmap? = null,
+    val previewBitmap: android.graphics.Bitmap? = null,
     val exportWidthPx: Int = 0,
     val exportHeightPx: Int = 0,
+    val effectiveDpi: Int = PrintDpi.DPI_600.value,
+    val wasCappedForMemory: Boolean = false,
     val settings: NegativeSettings = NegativeSettings(),
     val isProcessing: Boolean = false,
     val isSaving: Boolean = false,
@@ -48,30 +52,43 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
-    private var sourceUri: Uri? = null
-    private var sourcePreviewBitmap: Bitmap? = null
+    private var sourceCacheFile: File? = null
+    private var sourcePreviewBitmap: android.graphics.Bitmap? = null
     private var originalWidth: Int = 0
     private var originalHeight: Int = 0
     private var previewJob: Job? = null
 
+    /**
+     * Must be invoked immediately inside the photo picker callback while the
+     * temporary URI permission is active. Copies bytes to cacheDir first, then
+     * decodes strictly from the local file.
+     */
     fun onPhotoSelected(uri: Uri) {
+        val appContext = getApplication<Application>()
+        val previousFile = sourceCacheFile
+
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessing = true) }
+            var copiedFile: File? = null
             try {
-                val decoded = withContext(Dispatchers.IO) {
-                    ImageProcessor.decodeWithExif(
-                        context = getApplication(),
-                        uri = uri,
-                        maxDimension = MAX_PREVIEW_PX
-                    )
+                // Copy synchronously on IO right away while URI permission grant is valid
+                copiedFile = withContext(Dispatchers.IO) {
+                    ImageProcessor.copyUriToCacheFile(appContext, uri, previousFile)
                 }
-                sourceUri = uri
+                sourceCacheFile = copiedFile
+
+                val decoded = withContext(Dispatchers.IO) {
+                    ImageProcessor.decodeFromFile(copiedFile, MAX_PREVIEW_PX)
+                }
+
                 sourcePreviewBitmap = decoded.bitmap
                 originalWidth = decoded.originalWidth
                 originalHeight = decoded.originalHeight
 
+                val current = _uiState.value.settings
                 val autoSettings = NegativeSettings(
-                    printFormat = _uiState.value.settings.printFormat,
+                    printFormat = current.printFormat,
+                    printDpi = current.printDpi,
                     viewMode = ViewMode.NEGATIVE
                 )
                 _uiState.update {
@@ -82,10 +99,19 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 schedulePreview(debounceMs = 0L)
             } catch (e: Exception) {
+                if (copiedFile != null && copiedFile != sourceCacheFile && copiedFile.exists()) {
+                    copiedFile.delete()
+                }
                 _uiState.update { it.copy(isProcessing = false) }
-                _messages.tryEmit("Ошибка загрузки фото: ${e.message ?: "неизвестная ошибка"}")
+                val details = "${e.javaClass.simpleName}: ${e.message ?: "без описания"}"
+                _messages.tryEmit("Ошибка загрузки фото — $details")
             }
         }
+    }
+
+    fun reportError(prefix: String, throwable: Throwable) {
+        val details = "${throwable.javaClass.simpleName}: ${throwable.message ?: "без описания"}"
+        _messages.tryEmit("$prefix — $details")
     }
 
     fun updateViewMode(mode: ViewMode) {
@@ -96,8 +122,12 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
         updateSettings(debounceMs = 0L) { it.copy(printFormat = format) }
     }
 
-    fun updateUvProfile(profile: UvInkProfile) {
-        updateSettings(debounceMs = 0L) { it.copy(uvProfile = profile) }
+    fun updatePrintDpi(dpi: PrintDpi) {
+        updateSettings(debounceMs = 0L) { it.copy(printDpi = dpi) }
+    }
+
+    fun updateInkMode(mode: InkMode) {
+        updateSettings(debounceMs = 0L) { it.copy(inkMode = mode) }
     }
 
     fun toggleAutoLevels(enabled: Boolean) {
@@ -136,13 +166,17 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
         updateSettings(debounceMs = 0L) { it.copy(whiteBorder = enabled) }
     }
 
-    fun updateMaxInkDensity(value: Float) {
-        updateSettings(debounceMs = 60L) { it.copy(maxInkDensity = value) }
+    fun toggleRegistrationMarks(enabled: Boolean) {
+        updateSettings(debounceMs = 0L) { it.copy(addRegistrationMarks = enabled) }
+    }
+
+    fun updateMaxDensity(value: Float) {
+        updateSettings(debounceMs = 60L) { it.copy(maxDensity = value) }
     }
 
     fun resetToAuto() {
         updateSettings(debounceMs = 0L) { it.resetTuning() }
-        _messages.tryEmit("Параметры сброшены на авто-пресет цианотипии")
+        _messages.tryEmit("Параметры сброшены на авто-пресет (UV Dye Boost, 100%)")
     }
 
     fun toggleTuningExpanded() {
@@ -179,7 +213,8 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
                         mode = settings.viewMode,
                         isExport = false,
                         origWidth = origW,
-                        origHeight = origH
+                        origHeight = origH,
+                        consumeSource = false
                     )
                 }
                 _uiState.update {
@@ -187,57 +222,63 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
                         previewBitmap = result.bitmap,
                         exportWidthPx = result.exportWidthPx,
                         exportHeightPx = result.exportHeightPx,
+                        effectiveDpi = result.effectiveDpi,
+                        wasCappedForMemory = result.wasCappedForMemory,
                         isProcessing = false
                     )
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(isProcessing = false) }
-                _messages.tryEmit("Ошибка обработки: ${e.message ?: "попробуйте другое фото"}")
+                val details = "${e.javaClass.simpleName}: ${e.message ?: "без описания"}"
+                _messages.tryEmit("Ошибка обработки — $details")
             }
         }
     }
 
     fun saveHighResPng() {
-        val uri = sourceUri ?: return
+        val file = sourceCacheFile ?: return
         val settings = _uiState.value.settings
+        val origW = originalWidth
+        val origH = originalHeight
         if (_uiState.value.isSaving) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isSaving = true) }
             try {
                 val saveMessage = withContext(Dispatchers.IO) {
-                    val decoded = ImageProcessor.decodeWithExif(
-                        context = getApplication(),
-                        uri = uri,
-                        maxDimension = MAX_EXPORT_PX
-                    )
-                    var processedBitmap: Bitmap? = null
+                    val geo = ImageProcessor.calculateExportGeometry(origW, origH, settings)
+                    val decodeMax = max(geo.widthPx, geo.heightPx)
+                    val decoded = ImageProcessor.decodeFromFile(file, decodeMax)
+                    val processed = withContext(Dispatchers.Default) {
+                        ImageProcessor.process(
+                            source = decoded.bitmap,
+                            settings = settings,
+                            mode = ViewMode.NEGATIVE,
+                            isExport = true,
+                            origWidth = decoded.originalWidth,
+                            origHeight = decoded.originalHeight,
+                            consumeSource = true
+                        )
+                    }
                     try {
-                        val processed = withContext(Dispatchers.Default) {
-                            ImageProcessor.process(
-                                source = decoded.bitmap,
-                                settings = settings,
-                                mode = ViewMode.NEGATIVE,
-                                isExport = true,
-                                origWidth = decoded.originalWidth,
-                                origHeight = decoded.originalHeight
-                            )
-                        }
-                        processedBitmap = processed.bitmap
-                        MediaStoreSaver.saveNegativePng(getApplication(), processed.bitmap)
-                            .getOrThrow()
+                        MediaStoreSaver.saveNegativePng(
+                            context = getApplication(),
+                            bitmap = processed.bitmap,
+                            effectiveDpi = processed.effectiveDpi,
+                            wasCappedForMemory = processed.wasCappedForMemory
+                        ).getOrThrow()
                     } finally {
-                        if (processedBitmap != null && processedBitmap !== decoded.bitmap) {
-                            processedBitmap.recycle()
-                        }
-                        decoded.bitmap.recycle()
+                        processed.bitmap.recycle()
                     }
                 }
                 _messages.tryEmit(saveMessage)
+            } catch (e: OutOfMemoryError) {
+                _messages.tryEmit("Недостаточно памяти для выбранного формата/DPI. Выберите 600 DPI или формат поменьше.")
             } catch (e: Exception) {
-                _messages.tryEmit("Не удалось сохранить PNG: ${e.message ?: "ошибка записи"}")
+                val details = "${e.javaClass.simpleName}: ${e.message ?: "ошибка записи"}"
+                _messages.tryEmit("Не удалось сохранить PNG — $details")
             } finally {
                 _uiState.update { it.copy(isSaving = false) }
             }
@@ -245,39 +286,48 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun printNegative(activity: Activity) {
-        val uri = sourceUri ?: return
+        val file = sourceCacheFile ?: return
         val settings = _uiState.value.settings
+        val origW = originalWidth
+        val origH = originalHeight
         if (_uiState.value.isPrinting) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isPrinting = true) }
             try {
                 val printBitmap = withContext(Dispatchers.IO) {
-                    val decoded = ImageProcessor.decodeWithExif(
-                        context = getApplication(),
-                        uri = uri,
-                        maxDimension = MAX_EXPORT_PX
-                    )
-                    try {
-                        withContext(Dispatchers.Default) {
-                            ImageProcessor.process(
-                                source = decoded.bitmap,
-                                settings = settings,
-                                mode = ViewMode.NEGATIVE,
-                                isExport = true,
-                                origWidth = decoded.originalWidth,
-                                origHeight = decoded.originalHeight
-                            ).bitmap
-                        }
-                    } finally {
-                        decoded.bitmap.recycle()
+                    val geo = ImageProcessor.calculateExportGeometry(origW, origH, settings)
+                    val decodeMax = max(geo.widthPx, geo.heightPx)
+                    val decoded = ImageProcessor.decodeFromFile(file, decodeMax)
+                    withContext(Dispatchers.Default) {
+                        ImageProcessor.process(
+                            source = decoded.bitmap,
+                            settings = settings,
+                            mode = ViewMode.NEGATIVE,
+                            isExport = true,
+                            origWidth = decoded.originalWidth,
+                            origHeight = decoded.originalHeight,
+                            consumeSource = true
+                        ).bitmap
                     }
                 }
                 NegativePrinter.printBitmap(activity, printBitmap)
+            } catch (e: OutOfMemoryError) {
+                _messages.tryEmit("Недостаточно памяти для печати в этом DPI. Выберите 600 DPI.")
             } catch (e: Exception) {
-                _messages.tryEmit("Ошибка печати: ${e.message ?: "неизвестная ошибка"}")
+                val details = "${e.javaClass.simpleName}: ${e.message ?: "без описания"}"
+                _messages.tryEmit("Ошибка печати — $details")
             } finally {
                 _uiState.update { it.copy(isPrinting = false) }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        sourceCacheFile?.let { file ->
+            if (file.exists()) {
+                file.delete()
             }
         }
     }

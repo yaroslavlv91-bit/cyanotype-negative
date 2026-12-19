@@ -31,11 +31,13 @@ import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -48,6 +50,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -73,12 +76,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.cyanotypenegative.model.InkMode
 import com.example.cyanotypenegative.model.NegativeSettings
+import com.example.cyanotypenegative.model.PrintDpi
 import com.example.cyanotypenegative.model.PrintFormat
-import com.example.cyanotypenegative.model.TARGET_DPI
-import com.example.cyanotypenegative.model.UvInkProfile
 import com.example.cyanotypenegative.model.ViewMode
 import com.example.cyanotypenegative.ui.theme.AmberSwatch
+import com.example.cyanotypenegative.ui.theme.DyeBoostSwatch
 import com.example.cyanotypenegative.ui.theme.NeutralInkSwatch
 import com.example.cyanotypenegative.ui.theme.OliveSwatch
 import java.util.Locale
@@ -90,13 +94,15 @@ fun CyanotypeScreen(
     state: CyanotypeUiState,
     snackbarHostState: SnackbarHostState,
     onPickPhoto: () -> Unit,
+    onPickPhotoFallback: () -> Unit,
     onViewModeChange: (ViewMode) -> Unit,
     onPrintFormatChange: (PrintFormat) -> Unit,
+    onPrintDpiChange: (PrintDpi) -> Unit,
     onSaveClick: () -> Unit,
     onPrintClick: () -> Unit,
     onToggleTuning: () -> Unit,
     onResetAuto: () -> Unit,
-    onUvProfileChange: (UvInkProfile) -> Unit,
+    onInkModeChange: (InkMode) -> Unit,
     onAutoLevelsChange: (Boolean) -> Unit,
     onSharpenToggle: (Boolean) -> Unit,
     onSharpenAmountChange: (Float) -> Unit,
@@ -106,8 +112,11 @@ fun CyanotypeScreen(
     onInvertChange: (Boolean) -> Unit,
     onMirrorChange: (Boolean) -> Unit,
     onWhiteBorderChange: (Boolean) -> Unit,
-    onMaxInkDensityChange: (Float) -> Unit
+    onRegistrationMarksChange: (Boolean) -> Unit,
+    onMaxDensityChange: (Float) -> Unit
 ) {
+    val activeDpi = state.settings.printDpi.value
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -126,7 +135,7 @@ fun CyanotypeScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Цифровой негатив · OHP · $TARGET_DPI DPI",
+                            text = "Цифровой негатив · OHP · $activeDpi DPI",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -155,7 +164,11 @@ fun CyanotypeScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             if (!state.hasImage) {
-                EmptyStateCard(onPickPhoto = onPickPhoto)
+                EmptyStateCard(
+                    defaultDpi = activeDpi,
+                    onPickPhoto = onPickPhoto,
+                    onPickPhotoFallback = onPickPhotoFallback
+                )
             } else {
                 PreviewCard(
                     state = state,
@@ -168,8 +181,17 @@ fun CyanotypeScreen(
                 )
 
                 PrintFormatSelector(
-                    selected = state.settings.printFormat,
-                    onSelect = onPrintFormatChange
+                    selectedFormat = state.settings.printFormat,
+                    selectedDpi = state.settings.printDpi,
+                    onSelectFormat = onPrintFormatChange
+                )
+
+                PrintDpiSelector(
+                    selectedDpi = state.settings.printDpi,
+                    selectedFormat = state.settings.printFormat,
+                    effectiveDpi = state.effectiveDpi,
+                    wasCappedForMemory = state.wasCappedForMemory,
+                    onSelectDpi = onPrintDpiChange
                 )
 
                 ActionButtonsRow(
@@ -184,7 +206,7 @@ fun CyanotypeScreen(
                     settings = state.settings,
                     onToggleExpanded = onToggleTuning,
                     onResetAuto = onResetAuto,
-                    onUvProfileChange = onUvProfileChange,
+                    onInkModeChange = onInkModeChange,
                     onAutoLevelsChange = onAutoLevelsChange,
                     onSharpenToggle = onSharpenToggle,
                     onSharpenAmountChange = onSharpenAmountChange,
@@ -194,7 +216,8 @@ fun CyanotypeScreen(
                     onInvertChange = onInvertChange,
                     onMirrorChange = onMirrorChange,
                     onWhiteBorderChange = onWhiteBorderChange,
-                    onMaxInkDensityChange = onMaxInkDensityChange
+                    onRegistrationMarksChange = onRegistrationMarksChange,
+                    onMaxDensityChange = onMaxDensityChange
                 )
             }
 
@@ -206,7 +229,11 @@ fun CyanotypeScreen(
 }
 
 @Composable
-private fun EmptyStateCard(onPickPhoto: () -> Unit) {
+private fun EmptyStateCard(
+    defaultDpi: Int,
+    onPickPhoto: () -> Unit,
+    onPickPhotoFallback: () -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -216,7 +243,7 @@ private fun EmptyStateCard(onPickPhoto: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 32.dp),
+                .padding(horizontal = 24.dp, vertical = 30.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -243,13 +270,13 @@ private fun EmptyStateCard(onPickPhoto: () -> Unit) {
             )
 
             Text(
-                text = "Выберите фото — приложение само учтёт EXIF-поворот, переведёт в Ч/Б (BT.709), выровняет уровни, добавит резкость 3×3, применит кривую цианотипии, инверсию, зеркало и профиль UV Оливковый.",
+                text = "Выберите фото — приложение автоматически выровняет поворот, переведёт в Ч/Б (BT.709), применит уровни, резкость 3×3, кривую цианотипии, инверсию, зеркало, профиль UV Dye Boost (100%), метки совмещения и экспорт $defaultDpi DPI.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             Button(
                 onClick = onPickPhoto,
@@ -267,6 +294,25 @@ private fun EmptyStateCard(onPickPhoto: () -> Unit) {
                     text = "Выбрать фото",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            OutlinedButton(
+                onClick = onPickPhotoFallback,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FolderOpen,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Открыть через Файлы (резервный)",
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }
@@ -316,7 +362,7 @@ private fun PreviewCard(
                 if (state.isProcessing) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = Color.White.copy(alpha = 0.88f),
+                        color = Color.White.copy(alpha = 0.90f),
                         shadowElevation = 2.dp
                     ) {
                         Row(
@@ -346,7 +392,8 @@ private fun PreviewCard(
             ) {
                 val (wCm, hCm) = state.settings.printFormat.physicalSizeCm(
                     state.exportWidthPx,
-                    state.exportHeightPx
+                    state.exportHeightPx,
+                    state.effectiveDpi
                 )
                 val infoText = if (state.exportWidthPx > 0 && state.exportHeightPx > 0) {
                     String.format(
@@ -356,7 +403,7 @@ private fun PreviewCard(
                         state.exportHeightPx,
                         wCm,
                         hCm,
-                        TARGET_DPI
+                        state.effectiveDpi
                     )
                 } else {
                     "Подготовка превью..."
@@ -405,12 +452,13 @@ private fun ViewModeSwitcher(
 
 @Composable
 private fun PrintFormatSelector(
-    selected: PrintFormat,
-    onSelect: (PrintFormat) -> Unit
+    selectedFormat: PrintFormat,
+    selectedDpi: PrintDpi,
+    onSelectFormat: (PrintFormat) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "Формат печати ($TARGET_DPI DPI)",
+            text = "Формат печати (${selectedDpi.value} DPI)",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 2.dp)
@@ -423,14 +471,84 @@ private fun PrintFormatSelector(
         ) {
             PrintFormat.entries.forEach { format ->
                 FilterChip(
-                    selected = selected == format,
-                    onClick = { onSelect(format) },
+                    selected = selectedFormat == format,
+                    onClick = { onSelectFormat(format) },
                     label = { Text(format.label) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                         selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrintDpiSelector(
+    selectedDpi: PrintDpi,
+    selectedFormat: PrintFormat,
+    effectiveDpi: Int,
+    wasCappedForMemory: Boolean,
+    onSelectDpi: (PrintDpi) -> Unit
+) {
+    val showWarning = selectedFormat.willExceedMemoryLimit(selectedDpi) || wasCappedForMemory
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "Разрешение печати (pHYs)",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 2.dp)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PrintDpi.entries.forEach { dpi ->
+                FilterChip(
+                    selected = selectedDpi == dpi,
+                    onClick = { onSelectDpi(dpi) },
+                    label = { Text(dpi.label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                )
+            }
+        }
+        Text(
+            text = "${selectedDpi.description} · ${selectedDpi.pixelsPerMeter} px/м",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 2.dp)
+        )
+        if (showWarning) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color(0xFFFFF4E5),
+                border = BorderStroke(1.dp, Color(0xFFF0C98D)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = Color(0xFF9A5B00),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "${selectedFormat.label} при ${selectedDpi.value} DPI превышает безопасный лимит ОЗУ — экспорт автоматически ограничится до ~$effectiveDpi DPI, чтобы избежать сбоя.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF6B3E00)
+                    )
+                }
             }
         }
     }
@@ -512,7 +630,7 @@ private fun TuningPanel(
     settings: NegativeSettings,
     onToggleExpanded: () -> Unit,
     onResetAuto: () -> Unit,
-    onUvProfileChange: (UvInkProfile) -> Unit,
+    onInkModeChange: (InkMode) -> Unit,
     onAutoLevelsChange: (Boolean) -> Unit,
     onSharpenToggle: (Boolean) -> Unit,
     onSharpenAmountChange: (Float) -> Unit,
@@ -522,8 +640,12 @@ private fun TuningPanel(
     onInvertChange: (Boolean) -> Unit,
     onMirrorChange: (Boolean) -> Unit,
     onWhiteBorderChange: (Boolean) -> Unit,
-    onMaxInkDensityChange: (Float) -> Unit
+    onRegistrationMarksChange: (Boolean) -> Unit,
+    onMaxDensityChange: (Float) -> Unit
 ) {
+    val activeDpi = settings.printDpi.value
+    val borderMm = settings.effectiveBorderMm.roundToInt()
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -595,15 +717,16 @@ private fun TuningPanel(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        UvInkProfile.entries.forEach { profile ->
+                        InkMode.entries.forEach { profile ->
                             val swatchColor = when (profile) {
-                                UvInkProfile.BW -> NeutralInkSwatch
-                                UvInkProfile.UV_OLIVE -> OliveSwatch
-                                UvInkProfile.UV_AMBER -> AmberSwatch
+                                InkMode.DYE_BOOST -> DyeBoostSwatch
+                                InkMode.BW -> NeutralInkSwatch
+                                InkMode.UV_OLIVE -> OliveSwatch
+                                InkMode.UV_AMBER -> AmberSwatch
                             }
                             FilterChip(
-                                selected = settings.uvProfile == profile,
-                                onClick = { onUvProfileChange(profile) },
+                                selected = settings.inkMode == profile,
+                                onClick = { onInkModeChange(profile) },
                                 leadingIcon = {
                                     Box(
                                         modifier = Modifier
@@ -618,7 +741,7 @@ private fun TuningPanel(
                     }
 
                     Text(
-                        text = settings.uvProfile.description,
+                        text = settings.inkMode.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -676,10 +799,10 @@ private fun TuningPanel(
 
                     LabeledSlider(
                         label = "Макс. плотность чернил",
-                        valueText = "${(settings.maxInkDensity * 100f).roundToInt()}%",
-                        value = settings.maxInkDensity,
-                        range = 0.60f..1.00f,
-                        onValueChange = onMaxInkDensityChange
+                        valueText = "${(settings.maxDensity * 100f).roundToInt()}%",
+                        value = settings.maxDensity,
+                        range = 0.70f..1.00f,
+                        onValueChange = onMaxDensityChange
                     )
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -699,9 +822,21 @@ private fun TuningPanel(
                     )
 
                     ToggleRow(
+                        title = "Метки совмещения (сэндвич)",
+                        subtitle = "Крестики по 4 углам вне фото (рамка мин. 6 мм при $activeDpi DPI)",
+                        checked = settings.addRegistrationMarks,
+                        onCheckedChange = onRegistrationMarksChange
+                    )
+
+                    ToggleRow(
                         title = "Белая рамка (~5 мм)",
-                        subtitle = "Свободное поле 59 px при 300 DPI",
-                        checked = settings.whiteBorder,
+                        subtitle = if (settings.addRegistrationMarks) {
+                            "Активна рамка $borderMm мм для меток совмещения ($activeDpi DPI)"
+                        } else {
+                            "Свободное поле 5 мм при $activeDpi DPI"
+                        },
+                        checked = settings.whiteBorder || settings.addRegistrationMarks,
+                        enabled = !settings.addRegistrationMarks,
                         onCheckedChange = onWhiteBorderChange
                     )
                 }
@@ -715,21 +850,31 @@ private fun ToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
             )
             Text(
                 text = subtitle,
@@ -737,7 +882,11 @@ private fun ToggleRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange
+        )
     }
 }
 
@@ -811,16 +960,17 @@ private fun OhpPrintTipsCard() {
                     modifier = Modifier.size(19.dp)
                 )
                 Text(
-                    text = "Памятка по печати на OHP-плёнке",
+                    text = "Памятка по печати (водные чернила / OHP)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
-            TipLine("Сторона печати: печатайте на слегка липкой/матовой стороне с покрытием.")
-            TipLine("Настройки принтера: «Глянцевая фотобумага», высокое качество, цветная печать.")
-            TipLine("Сушка: дайте чернилам высохнуть 10–15 мин перед контактом с бумагой.")
-            TipLine("Экспозиция: кладите негатив стороной с чернилами прямо к эмульсии бумаги.")
+            TipLine("Цветная печать (не Ч/Б!) — профиль UV Dye Boost блокирует УФ жёлтым/оранжевым.")
+            TipLine("Тип бумаги: Глянцевая фотобумага (не Плёнка!).")
+            TipLine("Высокое качество, выкл. быструю двунаправленную печать.")
+            TipLine("Для макс. плотности можно распечатать 2 копии и совместить по угловым крестикам.")
+            TipLine("Сушка 20–30 мин перед контактом с бумагой (эмульсия к эмульсии).")
         }
     }
 }

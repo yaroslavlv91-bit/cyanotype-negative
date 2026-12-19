@@ -1,15 +1,21 @@
 package com.example.cyanotypenegative.processing
 
+import android.content.Context
 import android.graphics.Bitmap
-import com.example.cyanotypenegative.model.PIXELS_PER_METER_300_DPI
-import java.io.ByteArrayOutputStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.CRC32
 
 /**
- * Writes a lossless PNG with an embedded pHYs chunk specifying 300 DPI (11811 px/m).
+ * Writes a lossless PNG with an embedded pHYs chunk specifying exact DPI (pixels/meter).
+ * Uses a temporary file in cacheDir to avoid large in-memory byte array spikes on 600–1200 DPI exports.
  */
 object PngDpiWriter {
 
@@ -21,61 +27,77 @@ object PngDpiWriter {
     private val TYPE_PHYS = "pHYs".toByteArray(Charsets.US_ASCII)
 
     fun writePngWithDpi(
+        context: Context,
         bitmap: Bitmap,
-        outputStream: OutputStream,
-        pixelsPerMeter: Int = PIXELS_PER_METER_300_DPI
-    ) {
-        val rawPngStream = ByteArrayOutputStream()
-        val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, rawPngStream)
-        if (!ok) {
-            throw IllegalStateException("Не удалось сжать изображение в PNG")
-        }
-        val rawBytes = rawPngStream.toByteArray()
-        injectPhysChunk(rawBytes, outputStream, pixelsPerMeter)
-    }
-
-    internal fun injectPhysChunk(
-        pngBytes: ByteArray,
         outputStream: OutputStream,
         pixelsPerMeter: Int
     ) {
-        if (pngBytes.size < 8 || !hasPngSignature(pngBytes)) {
-            outputStream.write(pngBytes)
-            outputStream.flush()
+        val tempFile = File.createTempFile("cyanotype_raw_", ".png", context.cacheDir)
+        try {
+            FileOutputStream(tempFile).use { rawOut ->
+                val bufferedOut = BufferedOutputStream(rawOut, 64 * 1024)
+                val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, bufferedOut)
+                bufferedOut.flush()
+                if (!ok) {
+                    throw IllegalStateException("Не удалось сжать изображение в PNG")
+                }
+            }
+
+            BufferedInputStream(FileInputStream(tempFile), 64 * 1024).use { input ->
+                val bufferedDst = BufferedOutputStream(outputStream, 64 * 1024)
+                injectPhysChunk(input, bufferedDst, pixelsPerMeter)
+                bufferedDst.flush()
+            }
+        } finally {
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
+        }
+    }
+
+    private fun injectPhysChunk(
+        input: InputStream,
+        output: OutputStream,
+        pixelsPerMeter: Int
+    ) {
+        val sig = ByteArray(8)
+        if (!readFully(input, sig) || !sig.contentEquals(PNG_SIGNATURE)) {
+            output.write(sig)
+            copyRemaining(input, output)
             return
         }
 
         val physChunk = buildPhysChunk(pixelsPerMeter)
-        var pos = 8
+        val header = ByteArray(8) // 4 bytes length + 4 bytes type
         var inserted = false
 
-        outputStream.write(pngBytes, 0, 8)
+        output.write(sig)
 
-        while (pos + 12 <= pngBytes.size) {
-            val length = readIntBigEndian(pngBytes, pos)
-            val totalChunkLen = 12 + length
-            if (length < 0 || pos + totalChunkLen > pngBytes.size) {
-                // Unexpected trailing bytes; write the rest as-is and finish
-                outputStream.write(pngBytes, pos, pngBytes.size - pos)
+        while (readFully(input, header)) {
+            val length = readIntBigEndian(header, 0)
+            val isIhdr = matchesType(header, 4, TYPE_IHDR)
+            val isPhys = matchesType(header, 4, TYPE_PHYS)
+
+            if (length < 0) {
+                output.write(header)
+                copyRemaining(input, output)
                 break
             }
 
-            val isIhdr = matchesType(pngBytes, pos + 4, TYPE_IHDR)
-            val isPhys = matchesType(pngBytes, pos + 4, TYPE_PHYS)
-
-            if (!isPhys) {
-                outputStream.write(pngBytes, pos, totalChunkLen)
+            if (isPhys) {
+                // Skip existing pHYs chunk + 4-byte CRC
+                skipFully(input, length.toLong() + 4L)
+                continue
             }
+
+            output.write(header)
+            copyExact(input, output, length.toLong() + 4L)
 
             if (isIhdr && !inserted) {
-                outputStream.write(physChunk)
+                output.write(physChunk)
                 inserted = true
             }
-
-            pos += totalChunkLen
         }
-
-        outputStream.flush()
     }
 
     private fun buildPhysChunk(pixelsPerMeter: Int): ByteArray {
@@ -98,11 +120,50 @@ object PngDpiWriter {
         }.array()
     }
 
-    private fun hasPngSignature(bytes: ByteArray): Boolean {
-        for (i in PNG_SIGNATURE.indices) {
-            if (bytes[i] != PNG_SIGNATURE[i]) return false
+    private fun readFully(input: InputStream, buffer: ByteArray): Boolean {
+        var offset = 0
+        while (offset < buffer.size) {
+            val n = input.read(buffer, offset, buffer.size - offset)
+            if (n <= 0) return false
+            offset += n
         }
         return true
+    }
+
+    private fun copyExact(input: InputStream, output: OutputStream, bytesToCopy: Long) {
+        val buf = ByteArray(32 * 1024)
+        var remaining = bytesToCopy
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, buf.size.toLong()).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n <= 0) break
+            output.write(buf, 0, n)
+            remaining -= n
+        }
+    }
+
+    private fun copyRemaining(input: InputStream, output: OutputStream) {
+        val buf = ByteArray(32 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            output.write(buf, 0, n)
+        }
+    }
+
+    private fun skipFully(input: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val scratch = ByteArray(1024)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = input.read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                if (n <= 0) break
+                remaining -= n
+            }
+        }
     }
 
     private fun matchesType(bytes: ByteArray, offset: Int, expected: ByteArray): Boolean {

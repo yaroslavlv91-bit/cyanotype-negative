@@ -7,7 +7,6 @@ import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import com.example.cyanotypenegative.model.PIXELS_PER_METER_300_DPI
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -18,9 +17,16 @@ object MediaStoreSaver {
 
     private const val SUBFOLDER = "CyanotypeNegatives"
 
-    fun saveNegativePng(context: Context, bitmap: Bitmap): Result<String> = runCatching {
+    fun saveNegativePng(
+        context: Context,
+        bitmap: Bitmap,
+        effectiveDpi: Int,
+        wasCappedForMemory: Boolean
+    ): Result<String> = runCatching {
+        val pixelsPerMeter = (effectiveDpi / 0.0254).toInt()
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "cyanotype_$timestamp.png"
+        val fileName = "cyanotype_${effectiveDpi}dpi_$timestamp.png"
+        val note = if (wasCappedForMemory) " · авто-ограничение от OOM" else ""
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relativePath = "${Environment.DIRECTORY_PICTURES}/$SUBFOLDER"
@@ -39,7 +45,7 @@ object MediaStoreSaver {
 
             try {
                 resolver.openOutputStream(uri)?.use { stream ->
-                    PngDpiWriter.writePngWithDpi(bitmap, stream, PIXELS_PER_METER_300_DPI)
+                    PngDpiWriter.writePngWithDpi(context, bitmap, stream, pixelsPerMeter)
                 } ?: throw IllegalStateException("Не удалось открыть поток записи")
 
                 val doneValues = ContentValues().apply {
@@ -51,7 +57,7 @@ object MediaStoreSaver {
                 throw e
             }
 
-            "Сохранено: $relativePath/$fileName (300 DPI)"
+            "Сохранено: $relativePath/$fileName ($effectiveDpi DPI$note)"
         } else {
             @Suppress("DEPRECATION")
             val picturesDir = Environment.getExternalStoragePublicDirectory(
@@ -63,7 +69,7 @@ object MediaStoreSaver {
             }
             val file = File(targetDir, fileName)
             FileOutputStream(file).use { stream ->
-                PngDpiWriter.writePngWithDpi(bitmap, stream, PIXELS_PER_METER_300_DPI)
+                PngDpiWriter.writePngWithDpi(context, bitmap, stream, pixelsPerMeter)
             }
             MediaScannerConnection.scanFile(
                 context,
@@ -71,7 +77,7 @@ object MediaStoreSaver {
                 arrayOf("image/png"),
                 null
             )
-            "Сохранено: Pictures/$SUBFOLDER/$fileName (300 DPI)"
+            "Сохранено: Pictures/$SUBFOLDER/$fileName ($effectiveDpi DPI$note)"
         }
     }
 }

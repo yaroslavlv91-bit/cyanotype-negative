@@ -5,19 +5,31 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.net.Uri
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.exifinterface.media.ExifInterface
-import com.example.cyanotypenegative.model.MAX_EXPORT_PX
+import com.example.cyanotypenegative.model.ExportGeometry
+import com.example.cyanotypenegative.model.MAX_ORIGINAL_FORMAT_EXPORT_PX
 import com.example.cyanotypenegative.model.MAX_PREVIEW_PX
+import com.example.cyanotypenegative.model.MM_PER_INCH
 import com.example.cyanotypenegative.model.NegativeSettings
 import com.example.cyanotypenegative.model.PrintFormat
+import com.example.cyanotypenegative.model.SAFE_MAX_EXPORT_PIXELS
 import com.example.cyanotypenegative.model.ViewMode
-import com.example.cyanotypenegative.model.borderPixelsAt300Dpi
+import com.example.cyanotypenegative.model.borderPixelsAtDpi
 import com.example.cyanotypenegative.model.computeFitDimensions
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 data class DecodedImage(
     val bitmap: Bitmap,
@@ -28,15 +40,19 @@ data class DecodedImage(
 data class ProcessedResult(
     val bitmap: Bitmap,
     val exportWidthPx: Int,
-    val exportHeightPx: Int
+    val exportHeightPx: Int,
+    val effectiveDpi: Int,
+    val wasCappedForMemory: Boolean
 )
 
 object ImageProcessor {
 
-    private const val CURVE_LUT_SIZE = 1024
     private const val AUTO_LEVEL_CLIP_FRACTION = 0.005f
+    private const val TEMP_PREFIX = "cyanotype_src_"
+    private const val MARK_RADIUS_MM = 1.8f     // 3.6 mm total crosshair diameter
+    private const val MARK_STROKE_MM = 0.18f    // crisp ~0.18 mm line weight
 
-    // Prussian blue simulation colors (positive print on cotton paper)
+    // Prussian blue simulation colors (positive print on warm cotton paper)
     private const val SHADOW_R = 11f
     private const val SHADOW_G = 34f
     private const val SHADOW_B = 64f
@@ -51,33 +67,110 @@ object ImageProcessor {
 
     private const val PAPER_BG_COLOR = 0xFFF4F1E8.toInt()
 
-    fun decodeWithExif(
-        context: Context,
-        uri: Uri,
-        maxDimension: Int
-    ): DecodedImage {
-        val resolver = context.contentResolver
+    /**
+     * Immediately copies the selected content:// URI into a private cache file
+     * while the temporary read grant is active.
+     */
+    fun copyUriToCacheFile(context: Context, uri: Uri, previousFile: File?): File {
+        val targetFile = File(context.cacheDir, "${TEMP_PREFIX}${System.currentTimeMillis()}.img")
+        try {
+            val resolver = context.contentResolver
+            val input = resolver.openInputStream(uri)
+                ?: throw IOException("ContentResolver.openInputStream вернул null для $uri")
+            var totalBytes = 0L
+            input.use { src ->
+                FileOutputStream(targetFile).use { dst ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = src.read(buffer)
+                        if (read <= 0) break
+                        dst.write(buffer, 0, read)
+                        totalBytes += read
+                    }
+                    dst.flush()
+                }
+            }
+            if (totalBytes <= 0L) {
+                targetFile.delete()
+                throw IOException("Выбранный файл пуст (0 байт)")
+            }
+            if (previousFile != null && previousFile != targetFile && previousFile.exists()) {
+                previousFile.delete()
+            }
+            return targetFile
+        } catch (e: Exception) {
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            throw e
+        }
+    }
 
+    /**
+     * Decodes a local cache file safely using ImageDecoder on API 28+
+     * (handles HEIC/HEIF/WebP/PNG/JPEG + automatic EXIF orientation),
+     * falling back to BitmapFactory + ExifInterface if needed.
+     */
+    fun decodeFromFile(file: File, maxDimension: Int): DecodedImage {
+        if (!file.exists() || file.length() <= 0L) {
+            throw IOException("Локальный временный файл изображения отсутствует")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                return decodeWithImageDecoder(file, maxDimension)
+            } catch (_: Throwable) {
+                // Fall back to BitmapFactory below
+            }
+        }
+        return decodeWithBitmapFactory(file, maxDimension)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeWithImageDecoder(file: File, maxDimension: Int): DecodedImage {
+        var origW = 0
+        var origH = 0
+        val source = ImageDecoder.createSource(file)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = true
+            origW = info.size.width
+            origH = info.size.height
+            val maxSide = max(origW, origH)
+            if (maxSide > maxDimension && maxSide > 0) {
+                val scale = maxDimension.toFloat() / maxSide.toFloat()
+                val targetW = (origW * scale).roundToInt().coerceAtLeast(1)
+                val targetH = (origH * scale).roundToInt().coerceAtLeast(1)
+                decoder.setTargetSize(targetW, targetH)
+            }
+        }
+        if (origW <= 0 || origH <= 0) {
+            origW = bitmap.width
+            origH = bitmap.height
+        }
+        return DecodedImage(
+            bitmap = bitmap,
+            originalWidth = origW,
+            originalHeight = origH
+        )
+    }
+
+    private fun decodeWithBitmapFactory(file: File, maxDimension: Int): DecodedImage {
         val bounds = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
-        resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
-        } ?: throw IllegalStateException("Не удалось открыть выбранное изображение")
-
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
         val rawW = bounds.outWidth
         val rawH = bounds.outHeight
         if (rawW <= 0 || rawH <= 0) {
-            throw IllegalStateException("Повреждённый или неподдерживаемый файл изображения")
+            throw IllegalStateException("Неподдерживаемый или повреждённый формат изображения")
         }
 
         val orientation = try {
-            resolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
+            ExifInterface(file).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
         } catch (_: Exception) {
             ExifInterface.ORIENTATION_NORMAL
         }
@@ -91,12 +184,11 @@ object ImageProcessor {
         val decodeOptions = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = false
+            inMutable = true
         }
 
-        val decoded = resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: throw IllegalStateException("Не удалось декодировать изображение")
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
+            ?: throw IllegalStateException("BitmapFactory не смог декодировать файл")
 
         val matrix = buildExifMatrix(orientation)
         val swapsAxes = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
@@ -116,10 +208,10 @@ object ImageProcessor {
         }
 
         val finalBitmap = if (matrix.isIdentity) {
-            if (decoded.config == Bitmap.Config.ARGB_8888) {
+            if (decoded.config == Bitmap.Config.ARGB_8888 && decoded.isMutable) {
                 decoded
             } else {
-                val copy = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                val copy = decoded.copy(Bitmap.Config.ARGB_8888, true)
                 decoded.recycle()
                 copy
             }
@@ -136,7 +228,13 @@ object ImageProcessor {
             if (transformed !== decoded) {
                 decoded.recycle()
             }
-            transformed
+            if (transformed.isMutable && transformed.config == Bitmap.Config.ARGB_8888) {
+                transformed
+            } else {
+                val copy = transformed.copy(Bitmap.Config.ARGB_8888, true)
+                transformed.recycle()
+                copy
+            }
         }
 
         return DecodedImage(
@@ -167,71 +265,92 @@ object ImageProcessor {
         return m
     }
 
-    fun calculateExportSize(
+    fun calculateExportGeometry(
         origWidth: Int,
         origHeight: Int,
         settings: NegativeSettings
-    ): Pair<Int, Int> {
+    ): ExportGeometry {
         val isLandscape = origWidth > origHeight
-        val formatTarget = settings.printFormat.targetPixelsAt300Dpi(isLandscape)
-        if (formatTarget != null) {
-            return formatTarget
+        val formatGeo = settings.printFormat.exportGeometry(settings.printDpi, isLandscape)
+        if (formatGeo != null) {
+            return formatGeo
         }
+
+        // ORIGINAL format: preserve high resolution without an artificial 4096 px cap,
+        // while staying within SAFE_MAX_EXPORT_PIXELS.
+        val dpi = settings.printDpi.value
+        val borderPx = borderPixelsAtDpi(settings.effectiveBorderMm, dpi)
         val maxOrig = max(origWidth, origHeight)
-        val scale = if (maxOrig > MAX_EXPORT_PX) {
-            MAX_EXPORT_PX.toFloat() / maxOrig.toFloat()
+        val scaleByMaxSide = if (maxOrig > MAX_ORIGINAL_FORMAT_EXPORT_PX) {
+            MAX_ORIGINAL_FORMAT_EXPORT_PX.toFloat() / maxOrig.toFloat()
         } else {
             1f
         }
-        val scaledW = (origWidth * scale).roundToInt().coerceAtLeast(1)
-        val scaledH = (origHeight * scale).roundToInt().coerceAtLeast(1)
-        if (!settings.whiteBorder) {
-            return scaledW to scaledH
+        var contentW = (origWidth * scaleByMaxSide).roundToInt().coerceAtLeast(1)
+        var contentH = (origHeight * scaleByMaxSide).roundToInt().coerceAtLeast(1)
+        var outW = contentW + borderPx * 2
+        var outH = contentH + borderPx * 2
+        var effectiveDpi = dpi
+        var capped = false
+
+        val total = outW.toLong() * outH.toLong()
+        if (total > SAFE_MAX_EXPORT_PIXELS) {
+            val scale = sqrt(SAFE_MAX_EXPORT_PIXELS.toDouble() / total.toDouble())
+            outW = (outW * scale).roundToInt().coerceAtLeast(1)
+            outH = (outH * scale).roundToInt().coerceAtLeast(1)
+            effectiveDpi = (dpi * scale).roundToInt().coerceAtLeast(300)
+            capped = true
         }
-        val borderPx = borderPixelsAt300Dpi()
-        val withBorderW = scaledW + borderPx * 2
-        val withBorderH = scaledH + borderPx * 2
-        if (max(withBorderW, withBorderH) <= MAX_EXPORT_PX) {
-            return withBorderW to withBorderH
-        }
-        val avail = MAX_EXPORT_PX - borderPx * 2
-        val (fitW, fitH) = computeFitDimensions(scaledW, scaledH, avail, avail)
-        return (fitW + borderPx * 2) to (fitH + borderPx * 2)
+
+        return ExportGeometry(
+            widthPx = outW,
+            heightPx = outH,
+            effectiveDpi = effectiveDpi,
+            wasCappedForMemory = capped
+        )
     }
 
+    /**
+     * Memory-optimized pipeline:
+     * Uses a single ByteArray luminance buffer + 256-entry LUTs + sliding 3-row buffers,
+     * writing processed pixels back in-place row-by-row into a mutable Bitmap.
+     */
     fun process(
         source: Bitmap,
         settings: NegativeSettings,
         mode: ViewMode,
         isExport: Boolean,
         origWidth: Int = source.width,
-        origHeight: Int = source.height
+        origHeight: Int = source.height,
+        consumeSource: Boolean = false
     ): ProcessedResult {
-        val (exportW, exportH) = calculateExportSize(origWidth, origHeight, settings)
+        val geo = calculateExportGeometry(origWidth, origHeight, settings)
 
         if (!isExport && mode == ViewMode.ORIGINAL) {
             return ProcessedResult(
                 bitmap = source,
-                exportWidthPx = exportW,
-                exportHeightPx = exportH
+                exportWidthPx = geo.widthPx,
+                exportHeightPx = geo.heightPx,
+                effectiveDpi = geo.effectiveDpi,
+                wasCappedForMemory = geo.wasCappedForMemory
             )
         }
 
         val targetCanvasSize = if (isExport) {
-            exportW to exportH
+            geo.widthPx to geo.heightPx
         } else {
-            computeFitDimensions(exportW, exportH, MAX_PREVIEW_PX, MAX_PREVIEW_PX)
+            computeFitDimensions(geo.widthPx, geo.heightPx, MAX_PREVIEW_PX, MAX_PREVIEW_PX)
         }
         val canvasW = targetCanvasSize.first.coerceAtLeast(1)
         val canvasH = targetCanvasSize.second.coerceAtLeast(1)
 
-        val borderPx300 = borderPixelsAt300Dpi()
-        val borderPx = if (settings.whiteBorder) {
+        val scaleToCanvas = canvasW.toFloat() / geo.widthPx.toFloat()
+        val exportBorderPx = borderPixelsAtDpi(settings.effectiveBorderMm, geo.effectiveDpi)
+        val borderPx = if (exportBorderPx > 0) {
             if (isExport) {
-                borderPx300
+                exportBorderPx
             } else {
-                val scale = canvasW.toFloat() / exportW.toFloat()
-                (borderPx300 * scale).roundToInt().coerceAtLeast(4)
+                (exportBorderPx * scaleToCanvas).roundToInt().coerceAtLeast(10)
             }
         } else {
             0
@@ -246,152 +365,182 @@ object ImageProcessor {
             computeFitDimensions(source.width, source.height, innerW, innerH)
         }
 
-        val scaledContent = if (source.width == contentW && source.height == contentH) {
-            source
-        } else {
-            Bitmap.createScaledBitmap(source, contentW, contentH, true)
-        }
-
-        val processedContent = try {
-            applyToneAndColorPipeline(scaledContent, settings, mode, isExport)
-        } finally {
-            if (scaledContent !== source) {
-                scaledContent.recycle()
+        val workBitmap = prepareMutableWorkBitmap(source, contentW, contentH, consumeSource)
+        try {
+            processInPlaceMemorySafe(workBitmap, settings, mode, isExport)
+        } catch (e: Exception) {
+            if (workBitmap !== source) {
+                workBitmap.recycle()
+            } else if (consumeSource) {
+                source.recycle()
             }
+            throw e
         }
 
-        val bgColor = if (!isExport && mode == ViewMode.SIMULATION) {
-            PAPER_BG_COLOR
-        } else {
-            Color.WHITE
-        }
+        val isSimulation = !isExport && mode == ViewMode.SIMULATION
+        val bgColor = if (isSimulation) PAPER_BG_COLOR else Color.WHITE
+        val drawMarks = !isSimulation && settings.addRegistrationMarks && borderPx > 0
 
-        val finalBitmap = if (contentW == canvasW && contentH == canvasH) {
-            processedContent
+        val finalBitmap = if (contentW == canvasW && contentH == canvasH && !drawMarks) {
+            workBitmap
         } else {
             val canvasBitmap = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(canvasBitmap)
             canvas.drawColor(bgColor)
             val left = (canvasW - contentW) / 2f
             val top = (canvasH - contentH) / 2f
-            canvas.drawBitmap(processedContent, left, top, null)
-            processedContent.recycle()
+            canvas.drawBitmap(workBitmap, left, top, null)
+            if (workBitmap !== source || consumeSource) {
+                workBitmap.recycle()
+            }
+            if (drawMarks) {
+                drawRegistrationMarks(
+                    canvas = canvas,
+                    canvasW = canvasW,
+                    canvasH = canvasH,
+                    borderPx = borderPx,
+                    effectiveDpi = geo.effectiveDpi,
+                    scaleToCanvas = scaleToCanvas
+                )
+            }
             canvasBitmap
         }
 
         return ProcessedResult(
             bitmap = finalBitmap,
-            exportWidthPx = exportW,
-            exportHeightPx = exportH
+            exportWidthPx = geo.widthPx,
+            exportHeightPx = geo.heightPx,
+            effectiveDpi = geo.effectiveDpi,
+            wasCappedForMemory = geo.wasCappedForMemory
         )
     }
 
-    private fun applyToneAndColorPipeline(
-        input: Bitmap,
+    private fun prepareMutableWorkBitmap(
+        source: Bitmap,
+        targetW: Int,
+        targetH: Int,
+        consumeSource: Boolean
+    ): Bitmap {
+        if (source.width == targetW && source.height == targetH) {
+            if (consumeSource && source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
+                return source
+            }
+            val copy = source.copy(Bitmap.Config.ARGB_8888, true)
+            if (consumeSource) {
+                source.recycle()
+            }
+            return copy
+        }
+        val scaled = Bitmap.createScaledBitmap(source, targetW, targetH, true)
+        if (consumeSource && scaled !== source) {
+            source.recycle()
+        }
+        if (scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888) {
+            return scaled
+        }
+        val mutableCopy = scaled.copy(Bitmap.Config.ARGB_8888, true)
+        if (scaled !== source) {
+            scaled.recycle()
+        }
+        return mutableCopy
+    }
+
+    private fun processInPlaceMemorySafe(
+        bitmap: Bitmap,
         settings: NegativeSettings,
         mode: ViewMode,
         isExport: Boolean
-    ): Bitmap {
-        val w = input.width
-        val h = input.height
-        val count = w * h
+    ) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val total = w * h
 
-        val pixels = IntArray(count)
-        input.getPixels(pixels, 0, w, 0, 0, w, h)
+        // 1. Single ByteArray luminance buffer (4x smaller than IntArray/FloatArray!)
+        val lum = ByteArray(total)
+        val hist = IntArray(256)
+        val rowPixels = IntArray(w)
 
-        // 1. Convert to grayscale luminance using BT.709
-        var lum = FloatArray(count)
-        for (i in 0 until count) {
-            val c = pixels[i]
-            val r = (c ushr 16) and 0xFF
-            val g = (c ushr 8) and 0xFF
-            val b = c and 0xFF
-            lum[i] = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-        }
-
-        // 2. Soft auto-levels (0.5% clipping at both ends)
-        if (settings.autoLevels) {
-            applyAutoLevels(lum)
-        }
-
-        // 3. Light 3x3 sharpening kernel for crisp film edges
-        if (settings.sharpenEnabled && settings.sharpenAmount > 0.001f) {
-            lum = applySharpen3x3(lum, w, h, settings.sharpenAmount)
-        }
-
-        // 4. Precompute cyanotype compensation LUT (deep shadow lift -> gamma -> contrast)
-        val lut = buildCyanotypeCurveLut(
-            gamma = settings.gamma.coerceIn(0.4f, 1.8f),
-            contrast = settings.contrast.coerceIn(0.5f, 2.0f),
-            shadowLift = settings.shadowLift.coerceIn(0f, 0.30f)
-        )
-
-        val isSimulation = !isExport && mode == ViewMode.SIMULATION
-        val mirror = !isSimulation && settings.mirrorHorizontal
-        val invert = settings.invert
-        val maxDensity = settings.maxInkDensity.coerceIn(0.5f, 1.0f)
-        val rBlock = settings.uvProfile.rBlock
-        val gBlock = settings.uvProfile.gBlock
-        val bBlock = settings.uvProfile.bBlock
-        val lutMaxIdx = CURVE_LUT_SIZE - 1
-
-        val outPixels = IntArray(count)
         for (y in 0 until h) {
+            bitmap.getPixels(rowPixels, 0, w, 0, y, w, 1)
             val rowOffset = y * w
             for (x in 0 until w) {
-                val srcIdx = rowOffset + x
-                val dstIdx = if (mirror) rowOffset + (w - 1 - x) else srcIdx
-
-                val rawV = lum[srcIdx].coerceIn(0f, 1f)
-                val v = lut[(rawV * lutMaxIdx).roundToInt()]
-
-                val rOut: Int
-                val gOut: Int
-                val bOut: Int
-
-                if (isSimulation) {
-                    // Positive cyanotype simulation (Prussian blue on warm cotton paper)
-                    if (v < 0.5f) {
-                        val t = v * 2f
-                        rOut = (SHADOW_R + (MID_R - SHADOW_R) * t).roundToInt()
-                        gOut = (SHADOW_G + (MID_G - SHADOW_G) * t).roundToInt()
-                        bOut = (SHADOW_B + (MID_B - SHADOW_B) * t).roundToInt()
-                    } else {
-                        val t = (v - 0.5f) * 2f
-                        rOut = (MID_R + (PAPER_R - MID_R) * t).roundToInt()
-                        gOut = (MID_G + (PAPER_G - MID_G) * t).roundToInt()
-                        bOut = (MID_B + (PAPER_B - MID_B) * t).roundToInt()
-                    }
-                } else {
-                    // Digital negative with UV ink blocking profile and max ink density cap
-                    val ink = if (invert) {
-                        v * maxDensity
-                    } else {
-                        (1f - v) * maxDensity
-                    }
-                    rOut = ((1f - ink * rBlock) * 255f).roundToInt().coerceIn(0, 255)
-                    gOut = ((1f - ink * gBlock) * 255f).roundToInt().coerceIn(0, 255)
-                    bOut = ((1f - ink * bBlock) * 255f).roundToInt().coerceIn(0, 255)
-                }
-
-                outPixels[dstIdx] = (0xFF shl 24) or
-                    (rOut.coerceIn(0, 255) shl 16) or
-                    (gOut.coerceIn(0, 255) shl 8) or
-                    bOut.coerceIn(0, 255)
+                val c = rowPixels[x]
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                // BT.709 integer approximation (sum of weights = 10000)
+                val yVal = ((2126 * r + 7152 * g + 722 * b + 5000) / 10000).coerceIn(0, 255)
+                lum[rowOffset + x] = yVal.toByte()
+                hist[yVal]++
             }
         }
 
-        return Bitmap.createBitmap(outPixels, w, h, Bitmap.Config.ARGB_8888)
-    }
-
-    private fun applyAutoLevels(lum: FloatArray) {
-        val hist = IntArray(256)
-        for (v in lum) {
-            val bin = (v * 255f).roundToInt().coerceIn(0, 255)
-            hist[bin]++
+        // 2. Build 256-entry auto-levels LUT (0.5% soft clipping)
+        val levelLut = if (settings.autoLevels) {
+            buildAutoLevelsLut(hist, total)
+        } else {
+            null
+        }
+        if (levelLut != null) {
+            for (i in 0 until total) {
+                val idx = lum[i].toInt() and 0xFF
+                lum[i] = levelLut[idx]
+            }
         }
 
-        val total = lum.size
+        // 3. Build 256-entry color LUT (cyanotype curve + invert + density + ink profile OR simulation)
+        val isSimulation = !isExport && mode == ViewMode.SIMULATION
+        val colorLut = buildColorLut(settings, isSimulation)
+
+        val sharpen = settings.sharpenEnabled && settings.sharpenAmount > 0.001f && w >= 3 && h >= 3
+        val mirror = !isSimulation && settings.mirrorHorizontal
+        val a = settings.sharpenAmount * 0.5f
+        val centerWeight = 1f + 4f * a
+
+        // 4. Sliding 3-row buffers so we can write processed rows back into `bitmap` in-place
+        val prevRow = ByteArray(w)
+        val currRow = ByteArray(w)
+        val nextRow = ByteArray(w)
+
+        System.arraycopy(lum, 0, prevRow, 0, w)
+        System.arraycopy(lum, 0, currRow, 0, w)
+        if (h > 1) {
+            System.arraycopy(lum, w, nextRow, 0, w)
+        } else {
+            System.arraycopy(lum, 0, nextRow, 0, w)
+        }
+
+        for (y in 0 until h) {
+            if (y > 0) {
+                // Rotate buffers without allocations
+                System.arraycopy(currRow, 0, prevRow, 0, w)
+                System.arraycopy(nextRow, 0, currRow, 0, w)
+                val nextY = (y + 1).coerceAtMost(h - 1)
+                System.arraycopy(lum, nextY * w, nextRow, 0, w)
+            }
+
+            val isEdgeY = y == 0 || y == h - 1
+            for (x in 0 until w) {
+                val lumByte: Int = if (sharpen && !isEdgeY && x > 0 && x < w - 1) {
+                    val center = currRow[x].toInt() and 0xFF
+                    val neighbors = (currRow[x - 1].toInt() and 0xFF) +
+                        (currRow[x + 1].toInt() and 0xFF) +
+                        (prevRow[x].toInt() and 0xFF) +
+                        (nextRow[x].toInt() and 0xFF)
+                    (center * centerWeight - a * neighbors).roundToInt().coerceIn(0, 255)
+                } else {
+                    currRow[x].toInt() and 0xFF
+                }
+
+                val dstX = if (mirror) (w - 1 - x) else x
+                rowPixels[dstX] = colorLut[lumByte]
+            }
+
+            bitmap.setPixels(rowPixels, 0, w, 0, y, w, 1)
+        }
+    }
+
+    private fun buildAutoLevelsLut(hist: IntArray, total: Int): ByteArray? {
         val clipCount = (total * AUTO_LEVEL_CLIP_FRACTION).roundToInt().coerceAtLeast(0)
 
         var lowBin = 0
@@ -410,62 +559,104 @@ object ImageProcessor {
             highBin--
         }
 
-        if (highBin <= lowBin + 1) return
+        if (highBin <= lowBin + 1) return null
 
-        val low = lowBin / 255f
-        val invRange = 255f / (highBin - lowBin).toFloat()
-        for (i in lum.indices) {
-            lum[i] = ((lum[i] - low) * invRange).coerceIn(0f, 1f)
-        }
-    }
-
-    private fun applySharpen3x3(
-        src: FloatArray,
-        w: Int,
-        h: Int,
-        amount: Float
-    ): FloatArray {
-        if (w < 3 || h < 3) return src
-        val dst = FloatArray(src.size)
-        val a = amount * 0.5f
-        val centerWeight = 1f + 4f * a
-
-        // Copy top and bottom border rows unchanged
-        System.arraycopy(src, 0, dst, 0, w)
-        System.arraycopy(src, (h - 1) * w, dst, (h - 1) * w, w)
-
-        for (y in 1 until h - 1) {
-            val row = y * w
-            dst[row] = src[row]
-            dst[row + w - 1] = src[row + w - 1]
-            for (x in 1 until w - 1) {
-                val idx = row + x
-                val value = src[idx] * centerWeight -
-                    a * (src[idx - 1] + src[idx + 1] + src[idx - w] + src[idx + w])
-                dst[idx] = value.coerceIn(0f, 1f)
-            }
-        }
-        return dst
-    }
-
-    private fun buildCyanotypeCurveLut(
-        gamma: Float,
-        contrast: Float,
-        shadowLift: Float
-    ): FloatArray {
-        val lut = FloatArray(CURVE_LUT_SIZE)
-        val last = (CURVE_LUT_SIZE - 1).toFloat()
-        for (i in 0 until CURVE_LUT_SIZE) {
-            var v = i / last
-            // Gentle lift only in deepest shadows to prevent plugged-up blues
-            val inv = 1f - v
-            v = (v + shadowLift * inv * inv * inv).coerceIn(0f, 1f)
-            // Gamma compensation (0.85 brightens positive -> denser midtone negative)
-            v = v.pow(gamma).coerceIn(0f, 1f)
-            // Contrast curve around midtones
-            v = ((v - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
-            lut[i] = v
+        val lut = ByteArray(256)
+        val scale = 255f / (highBin - lowBin).toFloat()
+        for (i in 0..255) {
+            lut[i] = ((i - lowBin) * scale).roundToInt().coerceIn(0, 255).toByte()
         }
         return lut
+    }
+
+    private fun buildColorLut(
+        settings: NegativeSettings,
+        isSimulation: Boolean
+    ): IntArray {
+        val gamma = settings.gamma.coerceIn(0.4f, 1.8f)
+        val contrast = settings.contrast.coerceIn(0.5f, 2.0f)
+        val shadowLift = settings.shadowLift.coerceIn(0f, 0.30f)
+        val maxDensity = settings.maxDensity.coerceIn(0.5f, 1.0f)
+        val invert = settings.invert
+        val inkMode = settings.inkMode
+
+        val lut = IntArray(256)
+        for (i in 0..255) {
+            var v = i / 255f
+            val inv = 1f - v
+            v = (v + shadowLift * inv * inv * inv).coerceIn(0f, 1f)
+            v = v.pow(gamma).coerceIn(0f, 1f)
+            v = ((v - 0.5f) * contrast + 0.5f).coerceIn(0f, 1f)
+
+            lut[i] = if (isSimulation) {
+                val r: Int
+                val g: Int
+                val b: Int
+                if (v < 0.5f) {
+                    val t = v * 2f
+                    r = (SHADOW_R + (MID_R - SHADOW_R) * t).roundToInt()
+                    g = (SHADOW_G + (MID_G - SHADOW_G) * t).roundToInt()
+                    b = (SHADOW_B + (MID_B - SHADOW_B) * t).roundToInt()
+                } else {
+                    val t = (v - 0.5f) * 2f
+                    r = (MID_R + (PAPER_R - MID_R) * t).roundToInt()
+                    g = (MID_G + (PAPER_G - MID_G) * t).roundToInt()
+                    b = (MID_B + (PAPER_B - MID_B) * t).roundToInt()
+                }
+                (0xFF shl 24) or
+                    (r.coerceIn(0, 255) shl 16) or
+                    (g.coerceIn(0, 255) shl 8) or
+                    b.coerceIn(0, 255)
+            } else {
+                val density = if (invert) {
+                    v * maxDensity
+                } else {
+                    (1f - v) * maxDensity
+                }
+                inkMode.colorForDensity(density)
+            }
+        }
+        return lut
+    }
+
+    /**
+     * Draws 4 strictly symmetric black crosshair + circle registration marks
+     * inside the white border corners (strictly outside the photo area).
+     */
+    private fun drawRegistrationMarks(
+        canvas: Canvas,
+        canvasW: Int,
+        canvasH: Int,
+        borderPx: Int,
+        effectiveDpi: Int,
+        scaleToCanvas: Float
+    ) {
+        val rawRadius = MARK_RADIUS_MM / MM_PER_INCH * effectiveDpi * scaleToCanvas
+        val radius = min(rawRadius, borderPx * 0.36f).coerceAtLeast(3f)
+        val ringRadius = radius * 0.50f
+        val strokeWidth = (MARK_STROKE_MM / MM_PER_INCH * effectiveDpi * scaleToCanvas)
+            .coerceAtLeast(1.25f)
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            this.strokeWidth = strokeWidth
+        }
+
+        val cx = borderPx * 0.5f
+        val cy = borderPx * 0.5f
+
+        val centers = arrayOf(
+            cx to cy,
+            (canvasW - cx) to cy,
+            cx to (canvasH - cy),
+            (canvasW - cx) to (canvasH - cy)
+        )
+
+        for ((x, y) in centers) {
+            canvas.drawLine(x - radius, y, x + radius, y, paint)
+            canvas.drawLine(x, y - radius, x, y + radius, paint)
+            canvas.drawCircle(x, y, ringRadius, paint)
+        }
     }
 }

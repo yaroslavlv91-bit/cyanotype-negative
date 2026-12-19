@@ -2,9 +2,11 @@ package com.example.cyanotypenegative
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -17,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.cyanotypenegative.ui.CyanotypeScreen
 import com.example.cyanotypenegative.ui.CyanotypeViewModel
@@ -26,7 +29,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        )
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
 
         setContent {
             CyanotypeTheme {
@@ -41,11 +51,38 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Fallback picker via ACTION_GET_CONTENT ("image/*") for EMUI/HarmonyOS without GMS
+                val fallbackGetContentLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.GetContent()
+                ) { uri ->
+                    if (uri != null) {
+                        vm.onPhotoSelected(uri)
+                    }
+                }
+
+                val openFallbackPicker = {
+                    try {
+                        fallbackGetContentLauncher.launch("image/*")
+                    } catch (e: Exception) {
+                        vm.reportError("Не удалось открыть выбор файлов", e)
+                    }
+                }
+
                 val photoPicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.PickVisualMedia()
                 ) { uri ->
                     if (uri != null) {
                         vm.onPhotoSelected(uri)
+                    }
+                }
+
+                val openPrimaryPicker = {
+                    try {
+                        photoPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    } catch (_: Exception) {
+                        openFallbackPicker()
                     }
                 }
 
@@ -76,18 +113,16 @@ class MainActivity : ComponentActivity() {
                 CyanotypeScreen(
                     state = state,
                     snackbarHostState = snackbarHostState,
-                    onPickPhoto = {
-                        photoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
+                    onPickPhoto = openPrimaryPicker,
+                    onPickPhotoFallback = openFallbackPicker,
                     onViewModeChange = vm::updateViewMode,
                     onPrintFormatChange = vm::updatePrintFormat,
+                    onPrintDpiChange = vm::updatePrintDpi,
                     onSaveClick = requestSave,
                     onPrintClick = { vm.printNegative(this@MainActivity) },
                     onToggleTuning = vm::toggleTuningExpanded,
                     onResetAuto = vm::resetToAuto,
-                    onUvProfileChange = vm::updateUvProfile,
+                    onInkModeChange = vm::updateInkMode,
                     onAutoLevelsChange = vm::toggleAutoLevels,
                     onSharpenToggle = vm::toggleSharpen,
                     onSharpenAmountChange = vm::updateSharpenAmount,
@@ -97,7 +132,8 @@ class MainActivity : ComponentActivity() {
                     onInvertChange = vm::toggleInvert,
                     onMirrorChange = vm::toggleMirror,
                     onWhiteBorderChange = vm::toggleWhiteBorder,
-                    onMaxInkDensityChange = vm::updateMaxInkDensity
+                    onRegistrationMarksChange = vm::toggleRegistrationMarks,
+                    onMaxDensityChange = vm::updateMaxDensity
                 )
             }
         }
