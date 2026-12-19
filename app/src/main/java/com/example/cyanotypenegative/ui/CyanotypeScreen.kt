@@ -6,9 +6,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,14 +32,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.ViewAgenda
+import androidx.compose.material.icons.rounded.ViewColumn
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -65,27 +76,42 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.cyanotypenegative.model.CropAspectPreset
+import com.example.cyanotypenegative.model.EditTool
 import com.example.cyanotypenegative.model.InkMode
 import com.example.cyanotypenegative.model.NegativeSettings
 import com.example.cyanotypenegative.model.PrintDpi
-import com.example.cyanotypenegative.model.PrintFormat
+import com.example.cyanotypenegative.model.SheetOrientation
 import com.example.cyanotypenegative.model.ViewMode
 import com.example.cyanotypenegative.ui.theme.AmberSwatch
 import com.example.cyanotypenegative.ui.theme.DyeBoostSwatch
 import com.example.cyanotypenegative.ui.theme.NeutralInkSwatch
 import com.example.cyanotypenegative.ui.theme.OliveSwatch
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,10 +119,22 @@ import kotlin.math.roundToInt
 fun CyanotypeScreen(
     state: CyanotypeUiState,
     snackbarHostState: SnackbarHostState,
-    onPickPhoto: () -> Unit,
-    onPickPhotoFallback: () -> Unit,
+    onPickPhotoForSlot: (Int) -> Unit,
+    onPickPhotoFallbackForSlot: (Int) -> Unit,
+    onSelectSlot: (Int) -> Unit,
+    onRemoveSlot: (Int) -> Unit,
+    onSheetOrientationChange: (SheetOrientation) -> Unit,
+    onEditToolChange: (EditTool) -> Unit,
+    onCanvasTransform: (dxFrac: Float, dyFrac: Float, zoomChange: Float) -> Unit,
+    onArrangeTopBottom: () -> Unit,
+    onArrangeSideBySide: () -> Unit,
+    onCenterSelected: () -> Unit,
+    onRotateSelected90: () -> Unit,
+    onFrameWidthChange: (Float) -> Unit,
+    onCropAspectChange: (CropAspectPreset) -> Unit,
+    onCropZoomChange: (Float) -> Unit,
+    onResetSelectedCrop: () -> Unit,
     onViewModeChange: (ViewMode) -> Unit,
-    onPrintFormatChange: (PrintFormat) -> Unit,
     onPrintDpiChange: (PrintDpi) -> Unit,
     onSaveClick: () -> Unit,
     onPrintClick: () -> Unit,
@@ -128,25 +166,26 @@ fun CyanotypeScreen(
                 title = {
                     Column {
                         Text(
-                            text = "Цианотипия",
+                            text = "Цианотипия · Лист A4",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Цифровой негатив · OHP · $activeDpi DPI",
+                            text = "${state.sheetOrientation.widthMm.roundToInt()}×${state.sheetOrientation.heightMm.roundToInt()} мм · OHP · $activeDpi DPI",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
                 actions = {
-                    if (state.hasImage) {
-                        IconButton(onClick = onPickPhoto) {
+                    if (state.hasAnyImage) {
+                        val nextEmptySlot = if (!state.hasPhoto2) 1 else state.selectedSlotIndex
+                        IconButton(onClick = { onPickPhotoForSlot(nextEmptySlot) }) {
                             Icon(
                                 imageVector = Icons.Rounded.AddPhotoAlternate,
-                                contentDescription = "Выбрать другое фото",
+                                contentDescription = if (!state.hasPhoto2) "Добавить фото 2" else "Заменить фото",
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
@@ -161,18 +200,41 @@ fun CyanotypeScreen(
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (!state.hasImage) {
+            if (!state.hasAnyImage) {
                 EmptyStateCard(
                     defaultDpi = activeDpi,
-                    onPickPhoto = onPickPhoto,
-                    onPickPhotoFallback = onPickPhotoFallback
+                    onPickPhoto = { onPickPhotoForSlot(0) },
+                    onPickPhotoFallback = { onPickPhotoFallbackForSlot(0) }
                 )
             } else {
-                PreviewCard(
+                InteractiveA4SheetCard(
                     state = state,
-                    onPickPhoto = onPickPhoto
+                    onSelectSlot = onSelectSlot,
+                    onCanvasTransform = onCanvasTransform
+                )
+
+                SheetSlotsAndLayoutBar(
+                    state = state,
+                    onSelectSlot = onSelectSlot,
+                    onPickPhotoForSlot = onPickPhotoForSlot,
+                    onSheetOrientationChange = onSheetOrientationChange,
+                    onArrangeTopBottom = onArrangeTopBottom,
+                    onArrangeSideBySide = onArrangeSideBySide
+                )
+
+                SelectedPhotoEditorCard(
+                    state = state,
+                    onEditToolChange = onEditToolChange,
+                    onFrameWidthChange = onFrameWidthChange,
+                    onCenterSelected = onCenterSelected,
+                    onRotateSelected90 = onRotateSelected90,
+                    onReplaceSelected = { onPickPhotoForSlot(state.selectedSlotIndex) },
+                    onRemoveSelected = { onRemoveSlot(state.selectedSlotIndex) },
+                    onCropAspectChange = onCropAspectChange,
+                    onCropZoomChange = onCropZoomChange,
+                    onResetSelectedCrop = onResetSelectedCrop
                 )
 
                 ViewModeSwitcher(
@@ -180,15 +242,9 @@ fun CyanotypeScreen(
                     onSelect = onViewModeChange
                 )
 
-                PrintFormatSelector(
-                    selectedFormat = state.settings.printFormat,
-                    selectedDpi = state.settings.printDpi,
-                    onSelectFormat = onPrintFormatChange
-                )
-
                 PrintDpiSelector(
                     selectedDpi = state.settings.printDpi,
-                    selectedFormat = state.settings.printFormat,
+                    orientation = state.sheetOrientation,
                     effectiveDpi = state.effectiveDpi,
                     wasCappedForMemory = state.wasCappedForMemory,
                     onSelectDpi = onPrintDpiChange
@@ -263,14 +319,14 @@ private fun EmptyStateCard(
             }
 
             Text(
-                text = "Автоподготовка негатива",
+                text = "Компоновка на плёнке A4",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center
             )
 
             Text(
-                text = "Выберите фото — приложение автоматически выровняет поворот, переведёт в Ч/Б (BT.709), применит уровни, резкость 3×3, кривую цианотипии, инверсию, зеркало, профиль UV Dye Boost (100%), метки совмещения и экспорт $defaultDpi DPI.",
+                text = "Загрузите 1 или 2 фотографии на один лист A4. Перемещайте и кадрируйте их пальцами прямо на поле листа, а приложение автоматически подготовит негатив (UV Dye Boost 100%, метки совмещения, $defaultDpi DPI).",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -285,13 +341,10 @@ private fun EmptyStateCard(
                     .height(52.dp),
                 shape = RoundedCornerShape(14.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.AddPhotoAlternate,
-                    contentDescription = null
-                )
+                Icon(imageVector = Icons.Rounded.AddPhotoAlternate, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Выбрать фото",
+                    text = "Выбрать фото 1",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -320,12 +373,18 @@ private fun EmptyStateCard(
 }
 
 @Composable
-private fun PreviewCard(
+private fun InteractiveA4SheetCard(
     state: CyanotypeUiState,
-    onPickPhoto: () -> Unit
+    onSelectSlot: (Int) -> Unit,
+    onCanvasTransform: (Float, Float, Float) -> Unit
 ) {
     val bitmap = state.previewBitmap
     val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
+    val latestOverlays by rememberUpdatedState(state.slotOverlays)
+    val latestOnSelect by rememberUpdatedState(onSelectSlot)
+    val latestOnTransform by rememberUpdatedState(onCanvasTransform)
+    val density = LocalDensity.current
+    var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -333,91 +392,466 @@ private fun PreviewCard(
         colors = CardDefaults.cardColors(containerColor = Color.White),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(
-                        if (bitmap != null && bitmap.height > 0) {
-                            (bitmap.width.toFloat() / bitmap.height.toFloat()).coerceIn(0.68f, 1.65f)
-                        } else {
-                            1.1f
-                        }
-                    )
-                    .background(Color(0xFFE7ECF1))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFFDDE4EB))
                     .padding(10.dp),
                 contentAlignment = Alignment.Center
             ) {
-                if (imageBitmap != null) {
-                    Image(
-                        bitmap = imageBitmap,
-                        contentDescription = state.settings.viewMode.label,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                }
+                // Exact A4 aspect ratio container — touch coords map 1:1 to sheet coordinates!
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(if (state.sheetOrientation == SheetOrientation.PORTRAIT) 0.84f else 1f)
+                        .aspectRatio(state.sheetOrientation.aspectRatio)
+                        .background(Color.White)
+                        .onSizeChanged { canvasSize = it }
+                        .pointerInput(Unit) {
+                            detectTapGestures { offset ->
+                                val w = canvasSize.width.toFloat().coerceAtLeast(1f)
+                                val h = canvasSize.height.toFloat().coerceAtLeast(1f)
+                                val fx = offset.x / w
+                                val fy = offset.y / h
+                                val hit = latestOverlays.lastOrNull { r ->
+                                    fx in r.leftFrac..r.rightFrac && fy in r.topFrac..r.bottomFrac
+                                }
+                                if (hit != null) {
+                                    latestOnSelect(hit.slotIndex)
+                                }
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val w = canvasSize.width.toFloat().coerceAtLeast(1f)
+                                val h = canvasSize.height.toFloat().coerceAtLeast(1f)
+                                latestOnTransform(pan.x / w, pan.y / h, zoom)
+                            }
+                        }
+                ) {
+                    if (imageBitmap != null) {
+                        Image(
+                            bitmap = imageBitmap,
+                            contentDescription = "Лист A4 (${state.settings.viewMode.label})",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
 
-                if (state.isProcessing) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.White.copy(alpha = 0.90f),
-                        shadowElevation = 2.dp
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    // Selection boxes & crop grid overlay (UI only, never exported)
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val w = size.width
+                        val h = size.height
+                        val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+
+                        for (overlay in state.slotOverlays) {
+                            val left = overlay.leftFrac * w
+                            val top = overlay.topFrac * h
+                            val rectW = (overlay.rightFrac - overlay.leftFrac) * w
+                            val rectH = (overlay.bottomFrac - overlay.topFrac) * h
+                            val isSelected = overlay.slotIndex == state.selectedSlotIndex
+
+                            if (isSelected) {
+                                // White halo + crisp cyanotype blue border
+                                drawRect(
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    topLeft = Offset(left, top),
+                                    size = Size(rectW, rectH),
+                                    style = Stroke(width = 4.5f)
+                                )
+                                drawRect(
+                                    color = Color(0xFF0D6EFD),
+                                    topLeft = Offset(left, top),
+                                    size = Size(rectW, rectH),
+                                    style = Stroke(width = 2.4f)
+                                )
+                                // Rule-of-thirds grid in Crop mode
+                                if (state.editTool == EditTool.CROP) {
+                                    val gridColor = Color.White.copy(alpha = 0.72f)
+                                    val thirdW = rectW / 3f
+                                    val thirdH = rectH / 3f
+                                    drawLine(gridColor, Offset(left + thirdW, top), Offset(left + thirdW, top + rectH), strokeWidth = 1.4f)
+                                    drawLine(gridColor, Offset(left + thirdW * 2, top), Offset(left + thirdW * 2, top + rectH), strokeWidth = 1.4f)
+                                    drawLine(gridColor, Offset(left, top + thirdH), Offset(left + rectW, top + thirdH), strokeWidth = 1.4f)
+                                    drawLine(gridColor, Offset(left, top + thirdH * 2), Offset(left + rectW, top + thirdH * 2), strokeWidth = 1.4f)
+                                }
+                            } else {
+                                drawRect(
+                                    color = Color(0xFF1E5F8A).copy(alpha = 0.55f),
+                                    topLeft = Offset(left, top),
+                                    size = Size(rectW, rectH),
+                                    style = Stroke(width = 1.6f, pathEffect = dash)
+                                )
+                            }
+                        }
+                    }
+
+                    // Small badge labels 1 / 2 when both photos are on the sheet
+                    if (state.photoCount == 2) {
+                        for (overlay in state.slotOverlays) {
+                            val isSelected = overlay.slotIndex == state.selectedSlotIndex
+                            Box(
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                // Position using simple alignment/padding fraction approximation
+                                val xDp = ((overlay.leftFrac * canvasSize.width) / density.density).dp + 4.dp
+                                val yDp = ((overlay.topFrac * canvasSize.height) / density.density).dp + 4.dp
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isSelected) Color(0xFF0D6EFD) else Color(0xAA133B5C),
+                                    modifier = Modifier
+                                        .padding(start = xDp.coerceAtLeast(2.dp), top = yDp.coerceAtLeast(2.dp))
+                                        .size(22.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "${overlay.slotIndex + 1}",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.isProcessing) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White.copy(alpha = 0.90f),
+                            modifier = Modifier.align(Alignment.Center)
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Text(
-                                text = "Обработка...",
-                                style = MaterialTheme.typography.labelLarge
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text("Обновление...", style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
                 }
             }
 
+            // Export summary line
+            val wCm = state.sheetOrientation.widthMm / 10f
+            val hCm = state.sheetOrientation.heightMm / 10f
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "A4 %.1f×%.1f см · %d×%d px · %d DPI · %d фото",
+                    wCm,
+                    hCm,
+                    state.exportWidthPx,
+                    state.exportHeightPx,
+                    state.effectiveDpi,
+                    state.photoCount
+                ),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SheetSlotsAndLayoutBar(
+    state: CyanotypeUiState,
+    onSelectSlot: (Int) -> Unit,
+    onPickPhotoForSlot: (Int) -> Unit,
+    onSheetOrientationChange: (SheetOrientation) -> Unit,
+    onArrangeTopBottom: () -> Unit,
+    onArrangeSideBySide: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = state.hasPhoto1 && state.selectedSlotIndex == 0,
+                onClick = { if (state.hasPhoto1) onSelectSlot(0) else onPickPhotoForSlot(0) },
+                label = { Text(if (state.hasPhoto1) "Фото 1" else "+ Фото 1") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            )
+
+            FilterChip(
+                selected = state.hasPhoto2 && state.selectedSlotIndex == 1,
+                onClick = { if (state.hasPhoto2) onSelectSlot(1) else onPickPhotoForSlot(1) },
+                leadingIcon = if (!state.hasPhoto2) {
+                    {
+                        Icon(
+                            imageVector = Icons.Rounded.AddPhotoAlternate,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                } else {
+                    null
+                },
+                label = { Text(if (state.hasPhoto2) "Фото 2" else "Добавить фото 2") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            )
+
+            FilterChip(
+                selected = false,
+                onClick = {
+                    val next = if (state.sheetOrientation == SheetOrientation.PORTRAIT) {
+                        SheetOrientation.LANDSCAPE
+                    } else {
+                        SheetOrientation.PORTRAIT
+                    }
+                    onSheetOrientationChange(next)
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.ScreenRotation,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = { Text(state.sheetOrientation.shortLabel) }
+            )
+        }
+
+        if (state.photoCount == 2) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val (wCm, hCm) = state.settings.printFormat.physicalSizeCm(
-                    state.exportWidthPx,
-                    state.exportHeightPx,
-                    state.effectiveDpi
+                FilterChip(
+                    selected = false,
+                    onClick = onArrangeTopBottom,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.ViewAgenda,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text("Верх / Низ") }
                 )
-                val infoText = if (state.exportWidthPx > 0 && state.exportHeightPx > 0) {
-                    String.format(
-                        Locale.US,
-                        "%d×%d px · %.1f×%.1f см · %d DPI",
-                        state.exportWidthPx,
-                        state.exportHeightPx,
-                        wCm,
-                        hCm,
-                        state.effectiveDpi
-                    )
-                } else {
-                    "Подготовка превью..."
-                }
+                FilterChip(
+                    selected = false,
+                    onClick = onArrangeSideBySide,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.ViewColumn,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text("Слева / Справа") }
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SelectedPhotoEditorCard(
+    state: CyanotypeUiState,
+    onEditToolChange: (EditTool) -> Unit,
+    onFrameWidthChange: (Float) -> Unit,
+    onCenterSelected: () -> Unit,
+    onRotateSelected90: () -> Unit,
+    onReplaceSelected: () -> Unit,
+    onRemoveSelected: () -> Unit,
+    onCropAspectChange: (CropAspectPreset) -> Unit,
+    onCropZoomChange: (Float) -> Unit,
+    onResetSelectedCrop: () -> Unit
+) {
+    val placement = state.selectedPlacement
+    val physSize = state.selectedPhysicalSizeCm
+    val slotNum = state.selectedSlotIndex + 1
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = infoText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+                    text = "Фото $slotNum на листе A4",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
                 )
-                TextButton(onClick = onPickPhoto) {
-                    Text("Другое фото")
+                if (physSize != null) {
+                    Text(
+                        text = String.format(Locale.US, "%.1f × %.1f см", physSize.first, physSize.second),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                EditTool.entries.forEachIndexed { index, tool ->
+                    SegmentedButton(
+                        selected = state.editTool == tool,
+                        onClick = { onEditToolChange(tool) },
+                        icon = {
+                            Icon(
+                                imageVector = if (tool == EditTool.POSITION) Icons.Rounded.OpenWith else Icons.Rounded.Crop,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = EditTool.entries.size
+                        )
+                    ) {
+                        Text(tool.label, maxLines = 1)
+                    }
+                }
+            }
+
+            if (state.editTool == EditTool.POSITION) {
+                Text(
+                    text = "Перетаскивайте фото по полю A4 пальцем, щипком меняйте масштаб.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                LabeledSlider(
+                    label = "Размер на листе A4",
+                    valueText = "${(placement.frameWidthFraction * 100f).roundToInt()}%",
+                    value = placement.frameWidthFraction,
+                    range = 0.18f..1.00f,
+                    onValueChange = onFrameWidthChange
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onCenterSelected,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("По центру")
+                    }
+                    OutlinedButton(
+                        onClick = onRotateSelected90,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.RotateRight, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("90°")
+                    }
+                    OutlinedButton(
+                        onClick = onReplaceSelected,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Заменить")
+                    }
+                    OutlinedButton(
+                        onClick = onRemoveSelected,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Убрать")
+                    }
+                }
+            } else {
+                Text(
+                    text = "Двигайте снимок внутри рамки, щипком или ползунком приближайте.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CropAspectPreset.entries.forEach { preset ->
+                        val selected = (preset.ratio == null && placement.cropAspectRatio == null) ||
+                            (preset.ratio != null && placement.cropAspectRatio != null &&
+                                abs(preset.ratio - placement.cropAspectRatio) < 0.01f)
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onCropAspectChange(preset) },
+                            label = { Text(preset.label) }
+                        )
+                    }
+                }
+
+                LabeledSlider(
+                    label = "Зум внутри кадра",
+                    valueText = String.format(Locale.US, "%.2f×", placement.cropZoom),
+                    value = placement.cropZoom,
+                    range = 1.0f..3.5f,
+                    onValueChange = onCropZoomChange
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onRotateSelected90,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.RotateRight, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Повернуть 90°")
+                    }
+                    FilledTonalButton(
+                        onClick = onResetSelectedCrop,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Сброс кадра")
+                    }
                 }
             }
         }
@@ -451,52 +885,18 @@ private fun ViewModeSwitcher(
 }
 
 @Composable
-private fun PrintFormatSelector(
-    selectedFormat: PrintFormat,
-    selectedDpi: PrintDpi,
-    onSelectFormat: (PrintFormat) -> Unit
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            text = "Формат печати (${selectedDpi.value} DPI)",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 2.dp)
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            PrintFormat.entries.forEach { format ->
-                FilterChip(
-                    selected = selectedFormat == format,
-                    onClick = { onSelectFormat(format) },
-                    label = { Text(format.label) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun PrintDpiSelector(
     selectedDpi: PrintDpi,
-    selectedFormat: PrintFormat,
+    orientation: SheetOrientation,
     effectiveDpi: Int,
     wasCappedForMemory: Boolean,
     onSelectDpi: (PrintDpi) -> Unit
 ) {
-    val showWarning = selectedFormat.willExceedMemoryLimit(selectedDpi) || wasCappedForMemory
+    val showWarning = orientation.willExceedMemoryLimit(selectedDpi) || wasCappedForMemory
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "Разрешение печати (pHYs)",
+            text = "Разрешение печати листа A4 (pHYs)",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 2.dp)
@@ -544,7 +944,7 @@ private fun PrintDpiSelector(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "${selectedFormat.label} при ${selectedDpi.value} DPI превышает безопасный лимит ОЗУ — экспорт автоматически ограничится до ~$effectiveDpi DPI, чтобы избежать сбоя.",
+                        text = "Лист A4 при ${selectedDpi.value} DPI превышает безопасный лимит ОЗУ — экспорт автоматически ограничится до ~$effectiveDpi DPI, чтобы избежать сбоя.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF6B3E00)
                     )
@@ -588,7 +988,7 @@ private fun ActionButtonsRow(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = if (isSaving) "Сохранение..." else "Сохранить PNG",
+                text = if (isSaving) "Сохранение..." else "Сохранить A4 PNG",
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -598,7 +998,7 @@ private fun ActionButtonsRow(
             onClick = onPrintClick,
             enabled = !isSaving && !isPrinting,
             modifier = Modifier
-                .weight(0.85f)
+                .weight(0.75f)
                 .height(50.dp),
             shape = RoundedCornerShape(14.dp)
         ) {
@@ -750,7 +1150,7 @@ private fun TuningPanel(
 
                     ToggleRow(
                         title = "Авто-уровни (0,5%)",
-                        subtitle = "Мягкое отсечение крайних светов и теней",
+                        subtitle = "Применяются отдельно к каждому фото",
                         checked = settings.autoLevels,
                         onCheckedChange = onAutoLevelsChange
                     )
@@ -816,14 +1216,14 @@ private fun TuningPanel(
 
                     ToggleRow(
                         title = "Зеркально по горизонтали",
-                        subtitle = "Эмульсия к бумаге для максимальной резкости",
+                        subtitle = "Зеркалится весь лист A4 (эмульсия к бумаге)",
                         checked = settings.mirrorHorizontal,
                         onCheckedChange = onMirrorChange
                     )
 
                     ToggleRow(
                         title = "Метки совмещения (сэндвич)",
-                        subtitle = "Крестики по 4 углам вне фото (рамка мин. 6 мм при $activeDpi DPI)",
+                        subtitle = "Крестики по 4 углам A4 (рамка мин. 6 мм при $activeDpi DPI)",
                         checked = settings.addRegistrationMarks,
                         onCheckedChange = onRegistrationMarksChange
                     )
@@ -960,7 +1360,7 @@ private fun OhpPrintTipsCard() {
                     modifier = Modifier.size(19.dp)
                 )
                 Text(
-                    text = "Памятка по печати (водные чернила / OHP)",
+                    text = "Памятка по печати (водные чернила / OHP A4)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary

@@ -16,7 +16,9 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -44,6 +46,7 @@ class MainActivity : ComponentActivity() {
                 val state by vm.uiState.collectAsState()
                 val snackbarHostState = remember { SnackbarHostState() }
                 val context = LocalContext.current
+                var pendingSlotIndex by remember { mutableIntStateOf(0) }
 
                 LaunchedEffect(Unit) {
                     vm.messages.collect { message ->
@@ -56,11 +59,12 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.GetContent()
                 ) { uri ->
                     if (uri != null) {
-                        vm.onPhotoSelected(uri)
+                        vm.onPhotoSelected(pendingSlotIndex, uri)
                     }
                 }
 
-                val openFallbackPicker = {
+                val openFallbackPicker: (Int) -> Unit = { slotIndex ->
+                    pendingSlotIndex = slotIndex
                     try {
                         fallbackGetContentLauncher.launch("image/*")
                     } catch (e: Exception) {
@@ -72,17 +76,18 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.PickVisualMedia()
                 ) { uri ->
                     if (uri != null) {
-                        vm.onPhotoSelected(uri)
+                        vm.onPhotoSelected(pendingSlotIndex, uri)
                     }
                 }
 
-                val openPrimaryPicker = {
+                val openPrimaryPicker: (Int) -> Unit = { slotIndex ->
+                    pendingSlotIndex = slotIndex
                     try {
                         photoPicker.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
                     } catch (_: Exception) {
-                        openFallbackPicker()
+                        openFallbackPicker(slotIndex)
                     }
                 }
 
@@ -113,10 +118,22 @@ class MainActivity : ComponentActivity() {
                 CyanotypeScreen(
                     state = state,
                     snackbarHostState = snackbarHostState,
-                    onPickPhoto = openPrimaryPicker,
-                    onPickPhotoFallback = openFallbackPicker,
+                    onPickPhotoForSlot = openPrimaryPicker,
+                    onPickPhotoFallbackForSlot = openFallbackPicker,
+                    onSelectSlot = vm::selectSlot,
+                    onRemoveSlot = vm::removeSlot,
+                    onSheetOrientationChange = vm::setSheetOrientation,
+                    onEditToolChange = vm::setEditTool,
+                    onCanvasTransform = vm::onCanvasTransform,
+                    onArrangeTopBottom = vm::arrangeTopBottom,
+                    onArrangeSideBySide = vm::arrangeSideBySide,
+                    onCenterSelected = vm::centerSelected,
+                    onRotateSelected90 = vm::rotateSelected90,
+                    onFrameWidthChange = vm::updateSelectedFrameWidth,
+                    onCropAspectChange = vm::updateSelectedCropAspect,
+                    onCropZoomChange = vm::updateSelectedCropZoom,
+                    onResetSelectedCrop = vm::resetSelectedCrop,
                     onViewModeChange = vm::updateViewMode,
-                    onPrintFormatChange = vm::updatePrintFormat,
                     onPrintDpiChange = vm::updatePrintDpi,
                     onSaveClick = requestSave,
                     onPrintClick = { vm.printNegative(this@MainActivity) },

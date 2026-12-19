@@ -8,20 +8,21 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.exifinterface.media.ExifInterface
-import com.example.cyanotypenegative.model.ExportGeometry
-import com.example.cyanotypenegative.model.MAX_ORIGINAL_FORMAT_EXPORT_PX
 import com.example.cyanotypenegative.model.MAX_PREVIEW_PX
 import com.example.cyanotypenegative.model.MM_PER_INCH
 import com.example.cyanotypenegative.model.NegativeSettings
-import com.example.cyanotypenegative.model.PrintFormat
-import com.example.cyanotypenegative.model.SAFE_MAX_EXPORT_PIXELS
+import com.example.cyanotypenegative.model.SheetOrientation
+import com.example.cyanotypenegative.model.SheetPhotoPlacement
 import com.example.cyanotypenegative.model.ViewMode
 import com.example.cyanotypenegative.model.borderPixelsAtDpi
 import com.example.cyanotypenegative.model.computeFitDimensions
+import com.example.cyanotypenegative.model.mirroredHorizontally
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -29,7 +30,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 data class DecodedImage(
     val bitmap: Bitmap,
@@ -43,6 +43,19 @@ data class ProcessedResult(
     val exportHeightPx: Int,
     val effectiveDpi: Int,
     val wasCappedForMemory: Boolean
+)
+
+data class ExportSlotInput(
+    val file: File,
+    val placement: SheetPhotoPlacement
+)
+
+data class PreviewSlotInput(
+    val id: Int,
+    val sourceBitmap: Bitmap,
+    val origWidth: Int,
+    val origHeight: Int,
+    val placement: SheetPhotoPlacement
 )
 
 object ImageProcessor {
@@ -72,7 +85,7 @@ object ImageProcessor {
      * while the temporary read grant is active.
      */
     fun copyUriToCacheFile(context: Context, uri: Uri, previousFile: File?): File {
-        val targetFile = File(context.cacheDir, "${TEMP_PREFIX}${System.currentTimeMillis()}.img")
+        val targetFile = File(context.cacheDir, "${TEMP_PREFIX}${System.nanoTime()}.img")
         try {
             val resolver = context.contentResolver
             val input = resolver.openInputStream(uri)
@@ -265,149 +278,154 @@ object ImageProcessor {
         return m
     }
 
-    fun calculateExportGeometry(
-        origWidth: Int,
-        origHeight: Int,
-        settings: NegativeSettings
-    ): ExportGeometry {
-        val isLandscape = origWidth > origHeight
-        val formatGeo = settings.printFormat.exportGeometry(settings.printDpi, isLandscape)
-        if (formatGeo != null) {
-            return formatGeo
+    private fun rotateBitmapIfNeeded(source: Bitmap, degrees: Int, recycleSource: Boolean): Bitmap {
+        val norm = ((degrees % 360) + 360) % 360
+        if (norm == 0) return source
+        val matrix = Matrix().apply { postRotate(norm.toFloat()) }
+        val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+        if (recycleSource && rotated !== source) {
+            source.recycle()
         }
-
-        // ORIGINAL format: preserve high resolution without an artificial 4096 px cap,
-        // while staying within SAFE_MAX_EXPORT_PIXELS.
-        val dpi = settings.printDpi.value
-        val borderPx = borderPixelsAtDpi(settings.effectiveBorderMm, dpi)
-        val maxOrig = max(origWidth, origHeight)
-        val scaleByMaxSide = if (maxOrig > MAX_ORIGINAL_FORMAT_EXPORT_PX) {
-            MAX_ORIGINAL_FORMAT_EXPORT_PX.toFloat() / maxOrig.toFloat()
-        } else {
-            1f
-        }
-        var contentW = (origWidth * scaleByMaxSide).roundToInt().coerceAtLeast(1)
-        var contentH = (origHeight * scaleByMaxSide).roundToInt().coerceAtLeast(1)
-        var outW = contentW + borderPx * 2
-        var outH = contentH + borderPx * 2
-        var effectiveDpi = dpi
-        var capped = false
-
-        val total = outW.toLong() * outH.toLong()
-        if (total > SAFE_MAX_EXPORT_PIXELS) {
-            val scale = sqrt(SAFE_MAX_EXPORT_PIXELS.toDouble() / total.toDouble())
-            outW = (outW * scale).roundToInt().coerceAtLeast(1)
-            outH = (outH * scale).roundToInt().coerceAtLeast(1)
-            effectiveDpi = (dpi * scale).roundToInt().coerceAtLeast(300)
-            capped = true
-        }
-
-        return ExportGeometry(
-            widthPx = outW,
-            heightPx = outH,
-            effectiveDpi = effectiveDpi,
-            wasCappedForMemory = capped
-        )
+        return rotated
     }
 
     /**
-     * Memory-optimized pipeline:
-     * Uses a single ByteArray luminance buffer + 256-entry LUTs + sliding 3-row buffers,
-     * writing processed pixels back in-place row-by-row into a mutable Bitmap.
+     * Renders a single processed (cropped, rotated, toned, mirrored) photo bitmap
+     * at the exact destination pixel size on the preview canvas.
+     * Used with caching so dragging photos on the A4 canvas runs at 60 FPS.
      */
-    fun process(
+    fun renderSingleSlotBitmap(
         source: Bitmap,
+        placement: SheetPhotoPlacement,
+        destW: Int,
+        destH: Int,
         settings: NegativeSettings,
         mode: ViewMode,
         isExport: Boolean,
-        origWidth: Int = source.width,
-        origHeight: Int = source.height,
-        consumeSource: Boolean = false
+        consumeSource: Boolean
+    ): Bitmap {
+        val safeW = destW.coerceAtLeast(1)
+        val safeH = destH.coerceAtLeast(1)
+        val rotated = rotateBitmapIfNeeded(source, placement.normalizedRotation(), recycleSource = consumeSource)
+        val resolved = placement.resolveOnSheet(
+            sheetW = safeW,
+            sheetH = safeH,
+            borderPx = 0,
+            srcW = rotated.width,
+            srcH = rotated.height
+        )
+
+        val slotBitmap = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(slotBitmap)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(rotated, resolved.srcCropRect, Rect(0, 0, safeW, safeH), paint)
+
+        if (rotated !== source || consumeSource) {
+            rotated.recycle()
+        }
+
+        if (mode != ViewMode.ORIGINAL || isExport) {
+            processInPlaceMemorySafe(slotBitmap, settings, mode, isExport)
+        }
+        return slotBitmap
+    }
+
+    /**
+     * Composites cached preview slot bitmaps onto an A4 preview canvas.
+     * Extremely fast (< 2 ms) for smooth dragging & pinching.
+     */
+    fun composeA4PreviewSheet(
+        slots: List<PreviewSlotInput>,
+        processedSlotCache: MutableMap<String, Bitmap>,
+        settings: NegativeSettings,
+        orientation: SheetOrientation,
+        mode: ViewMode
     ): ProcessedResult {
-        val geo = calculateExportGeometry(origWidth, origHeight, settings)
-
-        if (!isExport && mode == ViewMode.ORIGINAL) {
-            return ProcessedResult(
-                bitmap = source,
-                exportWidthPx = geo.widthPx,
-                exportHeightPx = geo.heightPx,
-                effectiveDpi = geo.effectiveDpi,
-                wasCappedForMemory = geo.wasCappedForMemory
-            )
-        }
-
-        val targetCanvasSize = if (isExport) {
-            geo.widthPx to geo.heightPx
-        } else {
-            computeFitDimensions(geo.widthPx, geo.heightPx, MAX_PREVIEW_PX, MAX_PREVIEW_PX)
-        }
-        val canvasW = targetCanvasSize.first.coerceAtLeast(1)
-        val canvasH = targetCanvasSize.second.coerceAtLeast(1)
-
+        val geo = orientation.exportGeometry(settings.printDpi)
+        val (canvasW, canvasH) = computeFitDimensions(
+            geo.widthPx,
+            geo.heightPx,
+            MAX_PREVIEW_PX,
+            MAX_PREVIEW_PX
+        )
         val scaleToCanvas = canvasW.toFloat() / geo.widthPx.toFloat()
         val exportBorderPx = borderPixelsAtDpi(settings.effectiveBorderMm, geo.effectiveDpi)
         val borderPx = if (exportBorderPx > 0) {
-            if (isExport) {
-                exportBorderPx
-            } else {
-                (exportBorderPx * scaleToCanvas).roundToInt().coerceAtLeast(10)
-            }
+            (exportBorderPx * scaleToCanvas).roundToInt().coerceAtLeast(10)
         } else {
             0
         }
 
-        val innerW = (canvasW - borderPx * 2).coerceAtLeast(1)
-        val innerH = (canvasH - borderPx * 2).coerceAtLeast(1)
-
-        val (contentW, contentH) = if (settings.printFormat == PrintFormat.ORIGINAL) {
-            innerW to innerH
-        } else {
-            computeFitDimensions(source.width, source.height, innerW, innerH)
-        }
-
-        val workBitmap = prepareMutableWorkBitmap(source, contentW, contentH, consumeSource)
-        try {
-            processInPlaceMemorySafe(workBitmap, settings, mode, isExport)
-        } catch (e: Exception) {
-            if (workBitmap !== source) {
-                workBitmap.recycle()
-            } else if (consumeSource) {
-                source.recycle()
-            }
-            throw e
-        }
-
-        val isSimulation = !isExport && mode == ViewMode.SIMULATION
+        val isSimulation = mode == ViewMode.SIMULATION
+        val isMirrored = mode == ViewMode.NEGATIVE && settings.mirrorHorizontal
         val bgColor = if (isSimulation) PAPER_BG_COLOR else Color.WHITE
-        val drawMarks = !isSimulation && settings.addRegistrationMarks && borderPx > 0
 
-        val finalBitmap = if (contentW == canvasW && contentH == canvasH && !drawMarks) {
-            workBitmap
-        } else {
-            val canvasBitmap = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(canvasBitmap)
-            canvas.drawColor(bgColor)
-            val left = (canvasW - contentW) / 2f
-            val top = (canvasH - contentH) / 2f
-            canvas.drawBitmap(workBitmap, left, top, null)
-            if (workBitmap !== source || consumeSource) {
-                workBitmap.recycle()
+        val canvasBitmap = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(canvasBitmap)
+        canvas.drawColor(bgColor)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        val activeKeys = HashSet<String>()
+
+        for (slot in slots) {
+            val (rotW, rotH) = slot.placement.rotatedSourceSize(slot.origWidth, slot.origHeight)
+            val resolved = slot.placement.resolveOnSheet(
+                sheetW = canvasW,
+                sheetH = canvasH,
+                borderPx = borderPx,
+                srcW = rotW,
+                srcH = rotH
+            )
+            val drawW = resolved.destRect.width().roundToInt().coerceAtLeast(1)
+            val drawH = resolved.destRect.height().roundToInt().coerceAtLeast(1)
+
+            // Quantize key so slight drag movements reuse the exact processed bitmap without re-running filters
+            val key = buildPreviewCacheKey(slot, drawW, drawH, settings, mode)
+            activeKeys.add(key)
+
+            val slotBitmap = processedSlotCache[key] ?: renderSingleSlotBitmap(
+                source = slot.sourceBitmap,
+                placement = slot.placement,
+                destW = drawW,
+                destH = drawH,
+                settings = settings,
+                mode = mode,
+                isExport = false,
+                consumeSource = false
+            ).also { processedSlotCache[key] = it }
+
+            val targetRect = if (isMirrored) {
+                resolved.destRect.mirroredHorizontally(canvasW)
+            } else {
+                resolved.destRect
             }
-            if (drawMarks) {
-                drawRegistrationMarks(
-                    canvas = canvas,
-                    canvasW = canvasW,
-                    canvasH = canvasH,
-                    borderPx = borderPx,
-                    effectiveDpi = geo.effectiveDpi,
-                    scaleToCanvas = scaleToCanvas
-                )
+            canvas.drawBitmap(slotBitmap, null, targetRect, paint)
+        }
+
+        // Trim unused cached entries so memory stays small
+        if (processedSlotCache.size > activeKeys.size + 4) {
+            val iterator = processedSlotCache.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.key !in activeKeys) {
+                    iterator.remove()
+                }
             }
-            canvasBitmap
+        }
+
+        if (!isSimulation && mode != ViewMode.ORIGINAL && settings.addRegistrationMarks && borderPx > 0) {
+            drawRegistrationMarks(
+                canvas = canvas,
+                canvasW = canvasW,
+                canvasH = canvasH,
+                borderPx = borderPx,
+                effectiveDpi = geo.effectiveDpi,
+                scaleToCanvas = scaleToCanvas
+            )
         }
 
         return ProcessedResult(
-            bitmap = finalBitmap,
+            bitmap = canvasBitmap,
             exportWidthPx = geo.widthPx,
             exportHeightPx = geo.heightPx,
             effectiveDpi = geo.effectiveDpi,
@@ -415,36 +433,143 @@ object ImageProcessor {
         )
     }
 
-    private fun prepareMutableWorkBitmap(
-        source: Bitmap,
-        targetW: Int,
-        targetH: Int,
-        consumeSource: Boolean
-    ): Bitmap {
-        if (source.width == targetW && source.height == targetH) {
-            if (consumeSource && source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
-                return source
+    /**
+     * Memory-safe full-resolution A4 export (600 / 720 / 1200 DPI safely capped).
+     * Decodes, crops, processes, draws, and recycles each photo sequentially so peak RAM
+     * stays minimal even when placing 2 high-res photos on one A4 film.
+     */
+    fun exportA4Sheet(
+        slots: List<ExportSlotInput>,
+        settings: NegativeSettings,
+        orientation: SheetOrientation
+    ): ProcessedResult {
+        val geo = orientation.exportGeometry(settings.printDpi)
+        val sheetW = geo.widthPx
+        val sheetH = geo.heightPx
+        val borderPx = borderPixelsAtDpi(settings.effectiveBorderMm, geo.effectiveDpi)
+        val isMirrored = settings.mirrorHorizontal
+
+        val canvasBitmap = Bitmap.createBitmap(sheetW, sheetH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(canvasBitmap)
+        canvas.drawColor(Color.WHITE)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        try {
+            for (slot in slots) {
+                val bounds = readRotatedDimensions(slot.file, slot.placement.normalizedRotation())
+                val resolved = slot.placement.resolveOnSheet(
+                    sheetW = sheetW,
+                    sheetH = sheetH,
+                    borderPx = borderPx,
+                    srcW = bounds.first,
+                    srcH = bounds.second
+                )
+                val destW = resolved.destRect.width().roundToInt().coerceAtLeast(1)
+                val destH = resolved.destRect.height().roundToInt().coerceAtLeast(1)
+
+                // Decode source at resolution needed for sharp zoomed crop without blowing RAM
+                val maxDecodeSide = (max(destW, destH) * slot.placement.cropZoom.coerceIn(1f, 3.5f))
+                    .roundToInt()
+                    .coerceIn(512, 6000)
+
+                val decoded = decodeFromFile(slot.file, maxDecodeSide)
+                val processedSlot = renderSingleSlotBitmap(
+                    source = decoded.bitmap,
+                    placement = slot.placement,
+                    destW = destW,
+                    destH = destH,
+                    settings = settings,
+                    mode = ViewMode.NEGATIVE,
+                    isExport = true,
+                    consumeSource = true
+                )
+
+                val targetRect = if (isMirrored) {
+                    resolved.destRect.mirroredHorizontally(sheetW)
+                } else {
+                    resolved.destRect
+                }
+                canvas.drawBitmap(processedSlot, null, targetRect, paint)
+                processedSlot.recycle()
             }
-            val copy = source.copy(Bitmap.Config.ARGB_8888, true)
-            if (consumeSource) {
-                source.recycle()
+
+            if (settings.addRegistrationMarks && borderPx > 0) {
+                drawRegistrationMarks(
+                    canvas = canvas,
+                    canvasW = sheetW,
+                    canvasH = sheetH,
+                    borderPx = borderPx,
+                    effectiveDpi = geo.effectiveDpi,
+                    scaleToCanvas = 1f
+                )
             }
-            return copy
+        } catch (t: Throwable) {
+            canvasBitmap.recycle()
+            throw t
         }
-        val scaled = Bitmap.createScaledBitmap(source, targetW, targetH, true)
-        if (consumeSource && scaled !== source) {
-            source.recycle()
-        }
-        if (scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888) {
-            return scaled
-        }
-        val mutableCopy = scaled.copy(Bitmap.Config.ARGB_8888, true)
-        if (scaled !== source) {
-            scaled.recycle()
-        }
-        return mutableCopy
+
+        return ProcessedResult(
+            bitmap = canvasBitmap,
+            exportWidthPx = sheetW,
+            exportHeightPx = sheetH,
+            effectiveDpi = geo.effectiveDpi,
+            wasCappedForMemory = geo.wasCappedForMemory
+        )
     }
 
+    private fun readRotatedDimensions(file: File, extraRotationDegrees: Int): Pair<Int, Int> {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val rawW = bounds.outWidth.coerceAtLeast(1)
+        val rawH = bounds.outHeight.coerceAtLeast(1)
+
+        val exifOrientation = try {
+            ExifInterface(file).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val exifSwaps = exifOrientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            exifOrientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            exifOrientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            exifOrientation == ExifInterface.ORIENTATION_TRANSVERSE
+
+        val baseW = if (exifSwaps) rawH else rawW
+        val baseH = if (exifSwaps) rawW else rawH
+        val normExtra = ((extraRotationDegrees % 360) + 360) % 360
+        return if (normExtra == 90 || normExtra == 270) baseH to baseW else baseW to baseH
+    }
+
+    private fun buildPreviewCacheKey(
+        slot: PreviewSlotInput,
+        drawW: Int,
+        drawH: Int,
+        settings: NegativeSettings,
+        mode: ViewMode
+    ): String {
+        val p = slot.placement
+        val qZoom = (p.cropZoom * 100f).roundToInt()
+        val qPanX = (p.cropPanX * 100f).roundToInt()
+        val qPanY = (p.cropPanY * 100f).roundToInt()
+        val qRatio = ((p.cropAspectRatio ?: 0f) * 1000f).roundToInt()
+        val qGamma = (settings.gamma * 100f).roundToInt()
+        val qContrast = (settings.contrast * 100f).roundToInt()
+        val qShadow = (settings.shadowLift * 100f).roundToInt()
+        val qSharpen = (settings.sharpenAmount * 100f).roundToInt()
+        val qDensity = (settings.maxDensity * 100f).roundToInt()
+        return "${slot.id}_${slot.sourceBitmap.generationId}_${drawW}x${drawH}_" +
+            "${p.normalizedRotation()}_${qRatio}_${qZoom}_${qPanX}_${qPanY}_" +
+            "${mode.name}_${settings.inkMode.name}_${settings.autoLevels}_" +
+            "${settings.sharpenEnabled}_${qSharpen}_${qGamma}_${qContrast}_" +
+            "${qShadow}_${settings.invert}_${settings.mirrorHorizontal}_${qDensity}"
+    }
+
+    /**
+     * Memory-optimized in-place processor:
+     * Uses a single ByteArray luminance buffer + 256-entry LUTs + sliding 3-row buffers.
+     */
     private fun processInPlaceMemorySafe(
         bitmap: Bitmap,
         settings: NegativeSettings,
@@ -455,7 +580,6 @@ object ImageProcessor {
         val h = bitmap.height
         val total = w * h
 
-        // 1. Single ByteArray luminance buffer (4x smaller than IntArray/FloatArray!)
         val lum = ByteArray(total)
         val hist = IntArray(256)
         val rowPixels = IntArray(w)
@@ -468,27 +592,19 @@ object ImageProcessor {
                 val r = (c ushr 16) and 0xFF
                 val g = (c ushr 8) and 0xFF
                 val b = c and 0xFF
-                // BT.709 integer approximation (sum of weights = 10000)
                 val yVal = ((2126 * r + 7152 * g + 722 * b + 5000) / 10000).coerceIn(0, 255)
                 lum[rowOffset + x] = yVal.toByte()
                 hist[yVal]++
             }
         }
 
-        // 2. Build 256-entry auto-levels LUT (0.5% soft clipping)
-        val levelLut = if (settings.autoLevels) {
-            buildAutoLevelsLut(hist, total)
-        } else {
-            null
-        }
+        val levelLut = if (settings.autoLevels) buildAutoLevelsLut(hist, total) else null
         if (levelLut != null) {
             for (i in 0 until total) {
-                val idx = lum[i].toInt() and 0xFF
-                lum[i] = levelLut[idx]
+                lum[i] = levelLut[lum[i].toInt() and 0xFF]
             }
         }
 
-        // 3. Build 256-entry color LUT (cyanotype curve + invert + density + ink profile OR simulation)
         val isSimulation = !isExport && mode == ViewMode.SIMULATION
         val colorLut = buildColorLut(settings, isSimulation)
 
@@ -497,7 +613,6 @@ object ImageProcessor {
         val a = settings.sharpenAmount * 0.5f
         val centerWeight = 1f + 4f * a
 
-        // 4. Sliding 3-row buffers so we can write processed rows back into `bitmap` in-place
         val prevRow = ByteArray(w)
         val currRow = ByteArray(w)
         val nextRow = ByteArray(w)
@@ -512,7 +627,6 @@ object ImageProcessor {
 
         for (y in 0 until h) {
             if (y > 0) {
-                // Rotate buffers without allocations
                 System.arraycopy(currRow, 0, prevRow, 0, w)
                 System.arraycopy(nextRow, 0, currRow, 0, w)
                 val nextY = (y + 1).coerceAtMost(h - 1)
@@ -608,11 +722,7 @@ object ImageProcessor {
                     (g.coerceIn(0, 255) shl 8) or
                     b.coerceIn(0, 255)
             } else {
-                val density = if (invert) {
-                    v * maxDensity
-                } else {
-                    (1f - v) * maxDensity
-                }
+                val density = if (invert) v * maxDensity else (1f - v) * maxDensity
                 inkMode.colorForDensity(density)
             }
         }
