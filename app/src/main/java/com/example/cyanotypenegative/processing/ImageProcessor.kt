@@ -17,6 +17,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.example.cyanotypenegative.model.MAX_PREVIEW_PX
 import com.example.cyanotypenegative.model.MM_PER_INCH
 import com.example.cyanotypenegative.model.NegativeSettings
+import com.example.cyanotypenegative.model.PhotoPreset
 import com.example.cyanotypenegative.model.SheetOrientation
 import com.example.cyanotypenegative.model.SheetPhotoPlacement
 import com.example.cyanotypenegative.model.ViewMode
@@ -47,7 +48,8 @@ data class ProcessedResult(
 
 data class ExportSlotInput(
     val file: File,
-    val placement: SheetPhotoPlacement
+    val placement: SheetPhotoPlacement,
+    val preset: PhotoPreset
 )
 
 data class PreviewSlotInput(
@@ -55,15 +57,18 @@ data class PreviewSlotInput(
     val sourceBitmap: Bitmap,
     val origWidth: Int,
     val origHeight: Int,
-    val placement: SheetPhotoPlacement
+    val placement: SheetPhotoPlacement,
+    val preset: PhotoPreset
 )
 
 object ImageProcessor {
 
     private const val AUTO_LEVEL_CLIP_FRACTION = 0.005f
     private const val TEMP_PREFIX = "cyanotype_src_"
-    private const val MARK_RADIUS_MM = 1.8f     // 3.6 mm total crosshair diameter
+    private const val MARK_RADIUS_MM = 1.6f     // 3.2 mm total crosshair diameter
+    private const val MARK_EDGE_GAP_MM = 0.8f   // maximally close (0.8 mm gap) outside each short side
     private const val MARK_STROKE_MM = 0.18f    // crisp ~0.18 mm line weight
+    private const val MARK_CENTER_DOT_MM = 0.22f
 
     // Prussian blue simulation colors (positive print on warm cotton paper)
     private const val SHADOW_R = 11f
@@ -292,7 +297,7 @@ object ImageProcessor {
     /**
      * Renders a single processed (cropped, rotated, toned, mirrored) photo bitmap
      * at the exact destination pixel size on the preview canvas.
-     * Used with caching so dragging photos on the A4 canvas runs at 60 FPS.
+     * Supports per-photo preset (NEGATIVE w/ UV ink mode, SIMULATION, or ORIGINAL).
      */
     fun renderSingleSlotBitmap(
         source: Bitmap,
@@ -300,7 +305,9 @@ object ImageProcessor {
         destW: Int,
         destH: Int,
         settings: NegativeSettings,
-        mode: ViewMode,
+        effectivePresetMode: ViewMode,
+        effectiveSettings: NegativeSettings,
+        sheetMirror: Boolean,
         isExport: Boolean,
         consumeSource: Boolean
     ): Bitmap {
@@ -324,10 +331,40 @@ object ImageProcessor {
             rotated.recycle()
         }
 
-        if (mode != ViewMode.ORIGINAL || isExport) {
-            processInPlaceMemorySafe(slotBitmap, settings, mode, isExport)
+        if (effectivePresetMode == ViewMode.ORIGINAL) {
+            if (sheetMirror) {
+                mirrorBitmapInPlace(slotBitmap)
+            }
+        } else {
+            processInPlaceMemorySafe(
+                bitmap = slotBitmap,
+                settings = effectiveSettings,
+                effectiveMode = effectivePresetMode,
+                mirrorPixels = sheetMirror,
+                isExport = isExport
+            )
         }
         return slotBitmap
+    }
+
+    private fun mirrorBitmapInPlace(bitmap: Bitmap) {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 1) return
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            var left = 0
+            var right = w - 1
+            while (left < right) {
+                val tmp = row[left]
+                row[left] = row[right]
+                row[right] = tmp
+                left++
+                right--
+            }
+            bitmap.setPixels(row, 0, w, 0, y, w, 1)
+        }
     }
 
     /**
@@ -366,6 +403,7 @@ object ImageProcessor {
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
         val activeKeys = HashSet<String>()
+        val targetRects = ArrayList<RectF>(slots.size)
 
         for (slot in slots) {
             val (rotW, rotH) = slot.placement.rotatedSourceSize(slot.origWidth, slot.origHeight)
@@ -379,8 +417,25 @@ object ImageProcessor {
             val drawW = resolved.destRect.width().roundToInt().coerceAtLeast(1)
             val drawH = resolved.destRect.height().roundToInt().coerceAtLeast(1)
 
+            val slotPresetMode: ViewMode
+            val slotSettings: NegativeSettings
+            when (mode) {
+                ViewMode.NEGATIVE -> {
+                    slotPresetMode = slot.preset.renderMode
+                    slotSettings = slot.preset.inkMode?.let { settings.copy(inkMode = it) } ?: settings
+                }
+                ViewMode.SIMULATION -> {
+                    slotPresetMode = ViewMode.SIMULATION
+                    slotSettings = settings
+                }
+                ViewMode.ORIGINAL -> {
+                    slotPresetMode = ViewMode.ORIGINAL
+                    slotSettings = settings
+                }
+            }
+
             // Quantize key so slight drag movements reuse the exact processed bitmap without re-running filters
-            val key = buildPreviewCacheKey(slot, drawW, drawH, settings, mode)
+            val key = buildPreviewCacheKey(slot, drawW, drawH, slotSettings, slotPresetMode, isMirrored)
             activeKeys.add(key)
 
             val slotBitmap = processedSlotCache[key] ?: renderSingleSlotBitmap(
@@ -389,7 +444,9 @@ object ImageProcessor {
                 destW = drawW,
                 destH = drawH,
                 settings = settings,
-                mode = mode,
+                effectivePresetMode = slotPresetMode,
+                effectiveSettings = slotSettings,
+                sheetMirror = isMirrored,
                 isExport = false,
                 consumeSource = false
             ).also { processedSlotCache[key] = it }
@@ -399,11 +456,12 @@ object ImageProcessor {
             } else {
                 resolved.destRect
             }
+            targetRects.add(targetRect)
             canvas.drawBitmap(slotBitmap, null, targetRect, paint)
         }
 
         // Trim unused cached entries so memory stays small
-        if (processedSlotCache.size > activeKeys.size + 4) {
+        if (processedSlotCache.size > activeKeys.size + 6) {
             val iterator = processedSlotCache.entries.iterator()
             while (iterator.hasNext()) {
                 val entry = iterator.next()
@@ -413,12 +471,12 @@ object ImageProcessor {
             }
         }
 
-        if (!isSimulation && mode != ViewMode.ORIGINAL && settings.addRegistrationMarks && borderPx > 0) {
-            drawRegistrationMarks(
+        if (!isSimulation && mode != ViewMode.ORIGINAL && settings.addRegistrationMarks) {
+            drawShortSideMarksForAll(
                 canvas = canvas,
+                rects = targetRects,
                 canvasW = canvasW,
                 canvasH = canvasH,
-                borderPx = borderPx,
                 effectiveDpi = geo.effectiveDpi,
                 scaleToCanvas = scaleToCanvas
             )
@@ -455,6 +513,7 @@ object ImageProcessor {
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
         try {
+            val targetRects = ArrayList<RectF>(slots.size)
             for (slot in slots) {
                 val bounds = readRotatedDimensions(slot.file, slot.placement.normalizedRotation())
                 val resolved = slot.placement.resolveOnSheet(
@@ -472,6 +531,9 @@ object ImageProcessor {
                     .roundToInt()
                     .coerceIn(512, 6000)
 
+                val slotPresetMode = slot.preset.renderMode
+                val slotSettings = slot.preset.inkMode?.let { settings.copy(inkMode = it) } ?: settings
+
                 val decoded = decodeFromFile(slot.file, maxDecodeSide)
                 val processedSlot = renderSingleSlotBitmap(
                     source = decoded.bitmap,
@@ -479,7 +541,9 @@ object ImageProcessor {
                     destW = destW,
                     destH = destH,
                     settings = settings,
-                    mode = ViewMode.NEGATIVE,
+                    effectivePresetMode = slotPresetMode,
+                    effectiveSettings = slotSettings,
+                    sheetMirror = isMirrored,
                     isExport = true,
                     consumeSource = true
                 )
@@ -489,16 +553,17 @@ object ImageProcessor {
                 } else {
                     resolved.destRect
                 }
+                targetRects.add(targetRect)
                 canvas.drawBitmap(processedSlot, null, targetRect, paint)
                 processedSlot.recycle()
             }
 
-            if (settings.addRegistrationMarks && borderPx > 0) {
-                drawRegistrationMarks(
+            if (settings.addRegistrationMarks) {
+                drawShortSideMarksForAll(
                     canvas = canvas,
+                    rects = targetRects,
                     canvasW = sheetW,
                     canvasH = sheetH,
-                    borderPx = borderPx,
                     effectiveDpi = geo.effectiveDpi,
                     scaleToCanvas = 1f
                 )
@@ -547,7 +612,8 @@ object ImageProcessor {
         drawW: Int,
         drawH: Int,
         settings: NegativeSettings,
-        mode: ViewMode
+        effectiveMode: ViewMode,
+        sheetMirror: Boolean
     ): String {
         val p = slot.placement
         val qZoom = (p.cropZoom * 100f).roundToInt()
@@ -561,9 +627,9 @@ object ImageProcessor {
         val qDensity = (settings.maxDensity * 100f).roundToInt()
         return "${slot.id}_${slot.sourceBitmap.generationId}_${drawW}x${drawH}_" +
             "${p.normalizedRotation()}_${qRatio}_${qZoom}_${qPanX}_${qPanY}_" +
-            "${mode.name}_${settings.inkMode.name}_${settings.autoLevels}_" +
+            "${effectiveMode.name}_${slot.preset.name}_${settings.inkMode.name}_${settings.autoLevels}_" +
             "${settings.sharpenEnabled}_${qSharpen}_${qGamma}_${qContrast}_" +
-            "${qShadow}_${settings.invert}_${settings.mirrorHorizontal}_${qDensity}"
+            "${qShadow}_${settings.invert}_${sheetMirror}_${qDensity}"
     }
 
     /**
@@ -573,7 +639,8 @@ object ImageProcessor {
     private fun processInPlaceMemorySafe(
         bitmap: Bitmap,
         settings: NegativeSettings,
-        mode: ViewMode,
+        effectiveMode: ViewMode,
+        mirrorPixels: Boolean,
         isExport: Boolean
     ) {
         val w = bitmap.width
@@ -605,12 +672,14 @@ object ImageProcessor {
             }
         }
 
-        val isSimulation = !isExport && mode == ViewMode.SIMULATION
+        val isSimulation = effectiveMode == ViewMode.SIMULATION
         val colorLut = buildColorLut(settings, isSimulation)
 
         val sharpen = settings.sharpenEnabled && settings.sharpenAmount > 0.001f && w >= 3 && h >= 3
-        val mirror = !isSimulation && settings.mirrorHorizontal
+        val mirror = mirrorPixels
         val a = settings.sharpenAmount * 0.5f
+        @Suppress("UNUSED_VARIABLE")
+        val unusedExport = isExport
         val centerWeight = 1f + 4f * a
 
         val prevRow = ByteArray(w)
@@ -730,43 +799,64 @@ object ImageProcessor {
     }
 
     /**
-     * Draws 4 strictly symmetric black crosshair + circle registration marks
-     * inside the white border corners (strictly outside the photo area).
+     * Draws precision registration crosshair targets maximally close to EACH inserted image,
+     * positioned at the midpoint of each of the rectangle's two short sides:
+     * - Portrait/square image (width <= height): top & bottom midpoints.
+     * - Landscape image (width > height): left & right midpoints.
+     * Drawn after horizontal mirroring so marks always align symmetrically on the sandwich film.
      */
-    private fun drawRegistrationMarks(
+    private fun drawShortSideMarksForAll(
         canvas: Canvas,
+        rects: List<RectF>,
         canvasW: Int,
         canvasH: Int,
-        borderPx: Int,
         effectiveDpi: Int,
         scaleToCanvas: Float
     ) {
-        val rawRadius = MARK_RADIUS_MM / MM_PER_INCH * effectiveDpi * scaleToCanvas
-        val radius = min(rawRadius, borderPx * 0.36f).coerceAtLeast(3f)
+        val pxPerMm = effectiveDpi / MM_PER_INCH * scaleToCanvas
+        val radius = (MARK_RADIUS_MM * pxPerMm).coerceAtLeast(3.5f)
         val ringRadius = radius * 0.50f
-        val strokeWidth = (MARK_STROKE_MM / MM_PER_INCH * effectiveDpi * scaleToCanvas)
-            .coerceAtLeast(1.25f)
+        val dotRadius = (MARK_CENTER_DOT_MM * pxPerMm).coerceAtLeast(1.0f)
+        val strokeWidth = (MARK_STROKE_MM * pxPerMm).coerceAtLeast(1.1f)
+        val centerOffset = (MARK_EDGE_GAP_MM * pxPerMm) + radius
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
             style = Paint.Style.STROKE
             this.strokeWidth = strokeWidth
         }
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
 
-        val cx = borderPx * 0.5f
-        val cy = borderPx * 0.5f
+        val pad = strokeWidth + 1.5f
+        val minX = radius + pad
+        val maxX = (canvasW - radius - pad).coerceAtLeast(minX)
+        val minY = radius + pad
+        val maxY = (canvasH - radius - pad).coerceAtLeast(minY)
 
-        val centers = arrayOf(
-            cx to cy,
-            (canvasW - cx) to cy,
-            cx to (canvasH - cy),
-            (canvasW - cx) to (canvasH - cy)
-        )
+        for (rect in rects) {
+            val marks = if (rect.width() <= rect.height()) {
+                // Short sides are top and bottom
+                listOf(
+                    rect.centerX().coerceIn(minX, maxX) to (rect.top - centerOffset).coerceIn(minY, maxY),
+                    rect.centerX().coerceIn(minX, maxX) to (rect.bottom + centerOffset).coerceIn(minY, maxY)
+                )
+            } else {
+                // Short sides are left and right
+                listOf(
+                    (rect.left - centerOffset).coerceIn(minX, maxX) to rect.centerY().coerceIn(minY, maxY),
+                    (rect.right + centerOffset).coerceIn(minX, maxX) to rect.centerY().coerceIn(minY, maxY)
+                )
+            }
 
-        for ((x, y) in centers) {
-            canvas.drawLine(x - radius, y, x + radius, y, paint)
-            canvas.drawLine(x, y - radius, x, y + radius, paint)
-            canvas.drawCircle(x, y, ringRadius, paint)
+            for ((x, y) in marks) {
+                canvas.drawLine(x - radius, y, x + radius, y, linePaint)
+                canvas.drawLine(x, y - radius, x, y + radius, linePaint)
+                canvas.drawCircle(x, y, ringRadius, linePaint)
+                canvas.drawCircle(x, y, dotRadius, dotPaint)
+            }
         }
     }
 }

@@ -2,9 +2,13 @@ package com.example.cyanotypenegative.model
 
 import android.graphics.Rect
 import android.graphics.RectF
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+const val MAX_PHOTO_SLOTS = 4
+const val MIN_PHOTO_SIZE_MM = 15f
 
 enum class SheetOrientation(
     val label: String,
@@ -49,6 +53,7 @@ enum class SheetOrientation(
 
 enum class EditTool(val label: String) {
     POSITION("Положение"),
+    SIZE("Размер мм"),
     CROP("Кадрирование")
 }
 
@@ -71,7 +76,7 @@ enum class CropAspectPreset(
 data class SheetPhotoPlacement(
     val centerX: Float = 0.5f,
     val centerY: Float = 0.5f,
-    val frameWidthFraction: Float = 0.88f,
+    val frameWidthFraction: Float = 0.86f,
     val cropAspectRatio: Float? = null,
     val rotationDegrees: Int = 0,
     val cropZoom: Float = 1f,
@@ -83,6 +88,11 @@ data class SheetPhotoPlacement(
     fun rotatedSourceSize(origW: Int, origH: Int): Pair<Int, Int> {
         val rot = normalizedRotation()
         return if (rot == 90 || rot == 270) origH to origW else origW to origH
+    }
+
+    fun effectiveFrameAspect(srcW: Int, srcH: Int): Float {
+        val srcAspect = (srcW.toFloat() / srcH.toFloat().coerceAtLeast(1f)).coerceIn(0.1f, 10f)
+        return (cropAspectRatio ?: srcAspect).coerceIn(0.15f, 6.5f)
     }
 
     fun resolveOnSheet(
@@ -100,9 +110,9 @@ data class SheetPhotoPlacement(
         val safeH = safeBottom - safeTop
 
         val srcAspect = (srcW.toFloat() / srcH.toFloat().coerceAtLeast(1f)).coerceIn(0.1f, 10f)
-        val frameAspect = (cropAspectRatio ?: srcAspect).coerceIn(0.15f, 6.5f)
+        val frameAspect = effectiveFrameAspect(srcW, srcH)
 
-        var frameW = (frameWidthFraction.coerceIn(0.15f, 1.0f) * sheetW).coerceAtLeast(16f)
+        var frameW = (frameWidthFraction.coerceIn(0.06f, 1.0f) * sheetW).coerceAtLeast(16f)
         var frameH = frameW / frameAspect
 
         // Keep frame strictly inside the A4 printable area preserving aspect ratio
@@ -159,7 +169,7 @@ data class SheetPhotoPlacement(
         )
     }
 
-    fun physicalSizeCm(
+    fun physicalSizeMm(
         sheetOrientation: SheetOrientation,
         effectiveBorderMm: Float,
         srcW: Int,
@@ -170,36 +180,108 @@ data class SheetPhotoPlacement(
         val sheetH = (sheetOrientation.heightMm * pxPerMm).roundToInt()
         val borderPx = (effectiveBorderMm * pxPerMm).roundToInt()
         val resolved = resolveOnSheet(sheetW, sheetH, borderPx, srcW, srcH)
-        val wCm = resolved.destRect.width() / pxPerMm / 10f
-        val hCm = resolved.destRect.height() / pxPerMm / 10f
-        return wCm to hCm
+        return (resolved.destRect.width() / pxPerMm) to (resolved.destRect.height() / pxPerMm)
+    }
+
+    /**
+     * Returns updated placement with exact target width in mm (aspect ratio preserved),
+     * plus a boolean flag indicating if it had to be clamped to the printable A4 area.
+     */
+    fun withWidthMm(
+        targetWidthMm: Float,
+        orientation: SheetOrientation,
+        effectiveBorderMm: Float,
+        srcW: Int,
+        srcH: Int
+    ): Pair<SheetPhotoPlacement, Boolean> {
+        val frameAspect = effectiveFrameAspect(srcW, srcH)
+        val safeW = (orientation.widthMm - 2f * effectiveBorderMm).coerceAtLeast(MIN_PHOTO_SIZE_MM)
+        val safeH = (orientation.heightMm - 2f * effectiveBorderMm).coerceAtLeast(MIN_PHOTO_SIZE_MM)
+        val maxW = min(safeW, safeH * frameAspect)
+        val minW = min(MIN_PHOTO_SIZE_MM, maxW)
+        val clampedW = targetWidthMm.coerceIn(minW, maxW)
+        val wasClamped = abs(clampedW - targetWidthMm) > 0.25f
+        val newFraction = (clampedW / orientation.widthMm).coerceIn(0.06f, 1.0f)
+        return copy(frameWidthFraction = newFraction) to wasClamped
+    }
+
+    /**
+     * Returns updated placement with exact target height in mm (aspect ratio preserved),
+     * plus a boolean flag indicating if it had to be clamped to the printable A4 area.
+     */
+    fun withHeightMm(
+        targetHeightMm: Float,
+        orientation: SheetOrientation,
+        effectiveBorderMm: Float,
+        srcW: Int,
+        srcH: Int
+    ): Pair<SheetPhotoPlacement, Boolean> {
+        val frameAspect = effectiveFrameAspect(srcW, srcH)
+        val safeW = (orientation.widthMm - 2f * effectiveBorderMm).coerceAtLeast(MIN_PHOTO_SIZE_MM)
+        val safeH = (orientation.heightMm - 2f * effectiveBorderMm).coerceAtLeast(MIN_PHOTO_SIZE_MM)
+        val maxH = min(safeH, safeW / frameAspect)
+        val minH = min(MIN_PHOTO_SIZE_MM, maxH)
+        val clampedH = targetHeightMm.coerceIn(minH, maxH)
+        val wasClamped = abs(clampedH - targetHeightMm) > 0.25f
+        val targetW = clampedH * frameAspect
+        val newFraction = (targetW / orientation.widthMm).coerceIn(0.06f, 1.0f)
+        return copy(frameWidthFraction = newFraction) to wasClamped
     }
 
     companion object {
         fun singleCentered(): SheetPhotoPlacement = SheetPhotoPlacement(
             centerX = 0.5f,
             centerY = 0.5f,
-            frameWidthFraction = 0.88f
+            frameWidthFraction = 0.86f
         )
 
-        fun twoStackedPair(orientation: SheetOrientation): Pair<SheetPhotoPlacement, SheetPhotoPlacement> {
-            val widthFrac = if (orientation == SheetOrientation.PORTRAIT) 0.84f else 0.44f
-            return if (orientation == SheetOrientation.PORTRAIT) {
-                SheetPhotoPlacement(centerX = 0.5f, centerY = 0.275f, frameWidthFraction = widthFrac) to
-                    SheetPhotoPlacement(centerX = 0.5f, centerY = 0.725f, frameWidthFraction = widthFrac)
-            } else {
-                SheetPhotoPlacement(centerX = 0.275f, centerY = 0.5f, frameWidthFraction = widthFrac) to
-                    SheetPhotoPlacement(centerX = 0.725f, centerY = 0.5f, frameWidthFraction = widthFrac)
+        fun autoGrid(count: Int, orientation: SheetOrientation): List<SheetPhotoPlacement> {
+            return when (count) {
+                1 -> listOf(singleCentered())
+                2 -> if (orientation == SheetOrientation.PORTRAIT) {
+                    twoTopBottom()
+                } else {
+                    twoSideBySide()
+                }
+                3 -> threeBalanced(orientation)
+                else -> grid2x2(orientation)
             }
         }
 
-        fun twoTopBottomPair(): Pair<SheetPhotoPlacement, SheetPhotoPlacement> =
-            SheetPhotoPlacement(centerX = 0.5f, centerY = 0.275f, frameWidthFraction = 0.84f) to
-                SheetPhotoPlacement(centerX = 0.5f, centerY = 0.725f, frameWidthFraction = 0.84f)
+        fun twoTopBottom(): List<SheetPhotoPlacement> = listOf(
+            SheetPhotoPlacement(centerX = 0.5f, centerY = 0.275f, frameWidthFraction = 0.80f),
+            SheetPhotoPlacement(centerX = 0.5f, centerY = 0.725f, frameWidthFraction = 0.80f)
+        )
 
-        fun twoSideBySidePair(): Pair<SheetPhotoPlacement, SheetPhotoPlacement> =
-            SheetPhotoPlacement(centerX = 0.275f, centerY = 0.5f, frameWidthFraction = 0.43f) to
-                SheetPhotoPlacement(centerX = 0.725f, centerY = 0.5f, frameWidthFraction = 0.43f)
+        fun twoSideBySide(): List<SheetPhotoPlacement> = listOf(
+            SheetPhotoPlacement(centerX = 0.275f, centerY = 0.5f, frameWidthFraction = 0.40f),
+            SheetPhotoPlacement(centerX = 0.725f, centerY = 0.5f, frameWidthFraction = 0.40f)
+        )
+
+        fun threeBalanced(orientation: SheetOrientation): List<SheetPhotoPlacement> =
+            if (orientation == SheetOrientation.PORTRAIT) {
+                listOf(
+                    SheetPhotoPlacement(centerX = 0.275f, centerY = 0.275f, frameWidthFraction = 0.39f),
+                    SheetPhotoPlacement(centerX = 0.725f, centerY = 0.275f, frameWidthFraction = 0.39f),
+                    SheetPhotoPlacement(centerX = 0.5f, centerY = 0.725f, frameWidthFraction = 0.58f)
+                )
+            } else {
+                listOf(
+                    SheetPhotoPlacement(centerX = 0.275f, centerY = 0.5f, frameWidthFraction = 0.39f),
+                    SheetPhotoPlacement(centerX = 0.725f, centerY = 0.275f, frameWidthFraction = 0.34f),
+                    SheetPhotoPlacement(centerX = 0.725f, centerY = 0.725f, frameWidthFraction = 0.34f)
+                )
+            }
+
+        fun grid2x2(orientation: SheetOrientation): List<SheetPhotoPlacement> {
+            val wFrac = if (orientation == SheetOrientation.PORTRAIT) 0.39f else 0.36f
+            return listOf(
+                SheetPhotoPlacement(centerX = 0.275f, centerY = 0.275f, frameWidthFraction = wFrac),
+                SheetPhotoPlacement(centerX = 0.725f, centerY = 0.275f, frameWidthFraction = wFrac),
+                SheetPhotoPlacement(centerX = 0.275f, centerY = 0.725f, frameWidthFraction = wFrac),
+                SheetPhotoPlacement(centerX = 0.725f, centerY = 0.725f, frameWidthFraction = wFrac)
+            )
+        }
     }
 }
 

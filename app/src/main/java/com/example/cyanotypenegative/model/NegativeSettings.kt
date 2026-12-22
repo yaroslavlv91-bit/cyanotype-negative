@@ -56,6 +56,13 @@ enum class InkMode(
         description = "Тёплая жёлто-янтарная защита"
     );
 
+    fun toPhotoPreset(): PhotoPreset = when (this) {
+        DYE_BOOST -> PhotoPreset.DYE_BOOST
+        BW -> PhotoPreset.BW
+        UV_OLIVE -> PhotoPreset.UV_OLIVE
+        UV_AMBER -> PhotoPreset.UV_AMBER
+    }
+
     fun colorForDensity(density: Float): Int {
         val d = density.coerceIn(0f, 1f)
         val r: Int
@@ -86,6 +93,57 @@ enum class InkMode(
         }
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
+}
+
+enum class PhotoPreset(
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+    val inkMode: InkMode?,
+    val renderMode: ViewMode
+) {
+    DYE_BOOST(
+        label = "UV Dye Boost",
+        shortLabel = "Dye Boost",
+        description = "Максимум жёлтого/оранжевого под водные чернила",
+        inkMode = InkMode.DYE_BOOST,
+        renderMode = ViewMode.NEGATIVE
+    ),
+    BW(
+        label = "Ч/Б негатив",
+        shortLabel = "Ч/Б",
+        description = "Нейтральные чёрные чернила",
+        inkMode = InkMode.BW,
+        renderMode = ViewMode.NEGATIVE
+    ),
+    UV_OLIVE(
+        label = "UV Оливковый",
+        shortLabel = "Оливковый",
+        description = "Макс. защита 365–400 нм",
+        inkMode = InkMode.UV_OLIVE,
+        renderMode = ViewMode.NEGATIVE
+    ),
+    UV_AMBER(
+        label = "UV Янтарный",
+        shortLabel = "Янтарный",
+        description = "Тёплая жёлто-янтарная защита",
+        inkMode = InkMode.UV_AMBER,
+        renderMode = ViewMode.NEGATIVE
+    ),
+    SIMULATION(
+        label = "Симуляция",
+        shortLabel = "Лазурь",
+        description = "Позитив в оттенках берлинской лазури",
+        inkMode = null,
+        renderMode = ViewMode.SIMULATION
+    ),
+    ORIGINAL(
+        label = "Оригинал",
+        shortLabel = "Оригинал",
+        description = "Исходное цветное фото без обработки",
+        inkMode = null,
+        renderMode = ViewMode.ORIGINAL
+    )
 }
 
 data class ExportGeometry(

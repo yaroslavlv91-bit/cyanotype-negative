@@ -9,16 +9,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
-val PrussianBlue = Color(0xFF133B5C)
-val CyanotypeBlue = Color(0xFF1E5F8A)
-val DeepPrussian = Color(0xFF0C2438)
-val PaperWhite = Color(0xFFF6F8FA)
-val SoftBlueContainer = Color(0xFFE3EEF6)
-val OnSoftBlueContainer = Color(0xFF0E2F4A)
-val DyeBoostSwatch = Color(0xFFC95A12)
+val PrussianBlue = Color(0xFF0E3250)
+val PrussianDeep = Color(0xFF092238)
+val CyanotypeBlue = Color(0xFF1C608C)
+val MistBlue = Color(0xFFDCE8F2)
+val StudioBackground = Color(0xFFF2F5F9)
+val CardSurface = Color(0xFFFFFFFF)
+val SoftBlueContainer = Color(0xFFE1ECF5)
+val OnSoftBlueContainer = Color(0xFF0B2942)
+val DarkroomBackdrop = Color(0xFF16212C)
+val HairlineBorder = Color(0xFFD2DCE6)
+val DyeBoostSwatch = Color(0xFFC85A17)
 val OliveSwatch = Color(0xFF4F5D24)
 val AmberSwatch = Color(0xFFAD6A1A)
 val NeutralInkSwatch = Color(0xFF2B2E33)
+val SelectionBlue = Color(0xFF1976D2)
+val SnapGuideColor = Color(0xFF26A69A)
 
 private val CyanotypeLightColors = lightColorScheme(
     primary = PrussianBlue,
@@ -27,18 +33,18 @@ private val CyanotypeLightColors = lightColorScheme(
     onPrimaryContainer = OnSoftBlueContainer,
     secondary = CyanotypeBlue,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFDCEBF5),
-    onSecondaryContainer = DeepPrussian,
+    secondaryContainer = MistBlue,
+    onSecondaryContainer = PrussianDeep,
     tertiary = DyeBoostSwatch,
     onTertiary = Color.White,
-    background = PaperWhite,
-    onBackground = Color(0xFF15202B),
-    surface = PaperWhite,
-    onSurface = Color(0xFF15202B),
-    surfaceVariant = Color(0xFFE9EEF3),
-    onSurfaceVariant = Color(0xFF4A5A6A),
-    outline = Color(0xFFC5D1DC),
-    outlineVariant = Color(0xFFDCE4EC)
+    background = StudioBackground,
+    onBackground = Color(0xFF111D28),
+    surface = StudioBackground,
+    onSurface = Color(0xFF111D28),
+    surfaceVariant = Color(0xFFE6ECF2),
+    onSurfaceVariant = Color(0xFF4A5B6B),
+    outline = Color(0xFFBFCBD7),
+    outlineVariant = HairlineBorder
 )
 
 @Composable

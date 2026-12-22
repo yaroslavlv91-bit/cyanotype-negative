@@ -9,8 +9,10 @@ import androidx.lifecycle.viewModelScope
 import com.example.cyanotypenegative.model.CropAspectPreset
 import com.example.cyanotypenegative.model.EditTool
 import com.example.cyanotypenegative.model.InkMode
+import com.example.cyanotypenegative.model.MAX_PHOTO_SLOTS
 import com.example.cyanotypenegative.model.MAX_PREVIEW_PX
 import com.example.cyanotypenegative.model.NegativeSettings
+import com.example.cyanotypenegative.model.PhotoPreset
 import com.example.cyanotypenegative.model.PrintDpi
 import com.example.cyanotypenegative.model.SheetOrientation
 import com.example.cyanotypenegative.model.SheetPhotoPlacement
@@ -38,6 +40,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
+import kotlin.math.abs
 
 data class LoadedSlot(
     val id: Int,
@@ -45,7 +49,16 @@ data class LoadedSlot(
     val previewBitmap: Bitmap,
     val originalWidth: Int,
     val originalHeight: Int,
-    val placement: SheetPhotoPlacement
+    val placement: SheetPhotoPlacement,
+    val preset: PhotoPreset
+)
+
+data class SlotSummary(
+    val slotIndex: Int,
+    val thumbnail: Bitmap,
+    val preset: PhotoPreset,
+    val widthMm: Float,
+    val heightMm: Float
 )
 
 data class SlotOverlayRect(
@@ -53,18 +66,24 @@ data class SlotOverlayRect(
     val leftFrac: Float,
     val topFrac: Float,
     val rightFrac: Float,
-    val bottomFrac: Float
+    val bottomFrac: Float,
+    val widthMm: Float,
+    val heightMm: Float,
+    val preset: PhotoPreset
 )
 
 data class CyanotypeUiState(
-    val hasPhoto1: Boolean = false,
-    val hasPhoto2: Boolean = false,
+    val slotSummaries: List<SlotSummary> = emptyList(),
     val selectedSlotIndex: Int = 0,
     val selectedPlacement: SheetPhotoPlacement = SheetPhotoPlacement.singleCentered(),
-    val selectedPhysicalSizeCm: Pair<Float, Float>? = null,
+    val selectedPreset: PhotoPreset = PhotoPreset.DYE_BOOST,
+    val selectedSizeMm: Pair<Float, Float>? = null,
     val slotOverlays: List<SlotOverlayRect> = emptyList(),
     val sheetOrientation: SheetOrientation = SheetOrientation.PORTRAIT,
     val editTool: EditTool = EditTool.POSITION,
+    val isA4EditorOpen: Boolean = false,
+    val snapGuideX: Boolean = false,
+    val snapGuideY: Boolean = false,
     val previewBitmap: Bitmap? = null,
     val exportWidthPx: Int = 4961,
     val exportHeightPx: Int = 7016,
@@ -76,8 +95,9 @@ data class CyanotypeUiState(
     val isPrinting: Boolean = false,
     val tuningExpanded: Boolean = false
 ) {
-    val hasAnyImage: Boolean get() = hasPhoto1 || hasPhoto2
-    val photoCount: Int get() = (if (hasPhoto1) 1 else 0) + (if (hasPhoto2) 1 else 0)
+    val photoCount: Int get() = slotSummaries.size
+    val hasAnyImage: Boolean get() = slotSummaries.isNotEmpty()
+    val canAddMore: Boolean get() = slotSummaries.size < MAX_PHOTO_SLOTS
 }
 
 class CyanotypeViewModel(application: Application) : AndroidViewModel(application) {
@@ -85,23 +105,31 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     private val _uiState = MutableStateFlow(CyanotypeUiState())
     val uiState: StateFlow<CyanotypeUiState> = _uiState.asStateFlow()
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
-    private val slots = arrayOfNulls<LoadedSlot>(2)
+    private val loadedSlots = ArrayList<LoadedSlot>(MAX_PHOTO_SLOTS)
     private val previewSlotCache = LinkedHashMap<String, Bitmap>()
     private val cacheMutex = Mutex()
     private var nextSlotId = 1
     private var previewJob: Job? = null
 
+    fun nextFreeSlotIndex(): Int =
+        if (loadedSlots.size < MAX_PHOTO_SLOTS) loadedSlots.size else _uiState.value.selectedSlotIndex
+
     /**
-     * Copies the selected URI immediately into cacheDir while temporary grant is active,
-     * decodes strictly from the local file, and places it into slot 0 or slot 1 on the A4 sheet.
+     * Immediately copies the chosen URI into cacheDir while temporary grant is active,
+     * decodes strictly from the local file, and inserts or replaces a slot (1..4) on A4.
      */
     fun onPhotoSelected(slotIndex: Int, uri: Uri) {
-        val safeIndex = slotIndex.coerceIn(0, 1)
         val appContext = getApplication<Application>()
-        val previousFile = slots[safeIndex]?.cacheFile
+        val isReplacing = slotIndex in 0 until loadedSlots.size
+        val previousFile = if (isReplacing) loadedSlots[slotIndex].cacheFile else null
+
+        if (!isReplacing && loadedSlots.size >= MAX_PHOTO_SLOTS) {
+            _messages.tryEmit("Можно разместить максимум $MAX_PHOTO_SLOTS фото на листе A4")
+            return
+        }
 
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessing = true) }
@@ -115,46 +143,61 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
                     ImageProcessor.decodeFromFile(copiedFile, MAX_PREVIEW_PX)
                 }
 
-                val hadOtherPhoto = slots[1 - safeIndex] != null
-                val wasEmpty = slots[safeIndex] == null
                 val orientation = _uiState.value.sheetOrientation
+                val targetIndex: Int
 
-                val placement: SheetPhotoPlacement
-                if (wasEmpty && hadOtherPhoto) {
-                    // Auto-arrange cleanly when adding the 2nd photo
-                    val (firstP, secondP) = SheetPhotoPlacement.twoStackedPair(orientation)
-                    val otherIdx = 1 - safeIndex
-                    val otherSlot = slots[otherIdx]
-                    if (otherSlot != null) {
-                        val keepOther = otherSlot.placement.copy(
-                            centerX = if (otherIdx == 0) firstP.centerX else secondP.centerX,
-                            centerY = if (otherIdx == 0) firstP.centerY else secondP.centerY,
-                            frameWidthFraction = if (otherIdx == 0) firstP.frameWidthFraction else secondP.frameWidthFraction
+                if (isReplacing) {
+                    val existing = loadedSlots[slotIndex]
+                    loadedSlots[slotIndex] = existing.copy(
+                        id = nextSlotId++,
+                        cacheFile = copiedFile,
+                        previewBitmap = decoded.bitmap,
+                        originalWidth = decoded.originalWidth,
+                        originalHeight = decoded.originalHeight,
+                        placement = existing.placement.copy(
+                            cropZoom = 1f,
+                            cropPanX = 0f,
+                            cropPanY = 0f,
+                            rotationDegrees = 0
                         )
-                        slots[otherIdx] = otherSlot.copy(placement = keepOther)
-                    }
-                    placement = if (safeIndex == 0) firstP else secondP
-                } else if (!wasEmpty) {
-                    // Replacing an existing slot keeps its position on the sheet
-                    val oldP = slots[safeIndex]!!.placement
-                    placement = oldP.copy(cropZoom = 1f, cropPanX = 0f, cropPanY = 0f, rotationDegrees = 0)
+                    )
+                    targetIndex = slotIndex
                 } else {
-                    placement = SheetPhotoPlacement.singleCentered()
+                    val newPreset = _uiState.value.settings.inkMode.toPhotoPreset()
+                    val newCount = loadedSlots.size + 1
+                    val autoPlacements = SheetPhotoPlacement.autoGrid(newCount, orientation)
+
+                    // Smoothly reposition existing slots to the new balanced layout
+                    for (i in loadedSlots.indices) {
+                        val s = loadedSlots[i]
+                        val p = autoPlacements[i]
+                        loadedSlots[i] = s.copy(
+                            placement = s.placement.copy(
+                                centerX = p.centerX,
+                                centerY = p.centerY,
+                                frameWidthFraction = p.frameWidthFraction
+                            )
+                        )
+                    }
+
+                    loadedSlots.add(
+                        LoadedSlot(
+                            id = nextSlotId++,
+                            cacheFile = copiedFile,
+                            previewBitmap = decoded.bitmap,
+                            originalWidth = decoded.originalWidth,
+                            originalHeight = decoded.originalHeight,
+                            placement = autoPlacements[newCount - 1],
+                            preset = newPreset
+                        )
+                    )
+                    targetIndex = loadedSlots.lastIndex
                 }
 
-                slots[safeIndex] = LoadedSlot(
-                    id = nextSlotId++,
-                    cacheFile = copiedFile,
-                    previewBitmap = decoded.bitmap,
-                    originalWidth = decoded.originalWidth,
-                    originalHeight = decoded.originalHeight,
-                    placement = placement
-                )
-
-                syncUiSlotMetadata(selectedIndex = safeIndex)
+                syncUiSlotMetadata(selectedIndex = targetIndex)
                 schedulePreview(debounceMs = 0L)
             } catch (e: Exception) {
-                if (copiedFile != null && copiedFile != slots[safeIndex]?.cacheFile && copiedFile.exists()) {
+                if (copiedFile != null && loadedSlots.none { it.cacheFile == copiedFile } && copiedFile.exists()) {
                     copiedFile.delete()
                 }
                 _uiState.update { it.copy(isProcessing = false) }
@@ -165,40 +208,47 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun removeSlot(slotIndex: Int) {
-        val safeIndex = slotIndex.coerceIn(0, 1)
-        val removed = slots[safeIndex] ?: return
+        if (slotIndex !in loadedSlots.indices) return
+        val removed = loadedSlots.removeAt(slotIndex)
         if (removed.cacheFile.exists()) {
             removed.cacheFile.delete()
         }
-        slots[safeIndex] = null
 
-        // If removing slot 0 while slot 1 exists, promote slot 1 to slot 0 cleanly
-        if (slots[0] == null && slots[1] != null) {
-            slots[0] = slots[1]
-            slots[1] = null
-        }
-
-        syncUiSlotMetadata(selectedIndex = 0)
-        if (_uiState.value.hasAnyImage) {
-            schedulePreview(debounceMs = 0L)
-        } else {
+        if (loadedSlots.isEmpty()) {
             _uiState.update {
                 it.copy(
-                    previewBitmap = null,
+                    slotSummaries = emptyList(),
+                    selectedSlotIndex = 0,
+                    selectedSizeMm = null,
                     slotOverlays = emptyList(),
+                    previewBitmap = null,
+                    isA4EditorOpen = false,
                     isProcessing = false
                 )
             }
             viewModelScope.launch {
                 cacheMutex.withLock { previewSlotCache.clear() }
             }
+            return
         }
+
+        val nextSelected = slotIndex.coerceAtMost(loadedSlots.lastIndex)
+        syncUiSlotMetadata(selectedIndex = nextSelected)
+        schedulePreview(debounceMs = 0L)
     }
 
     fun selectSlot(slotIndex: Int) {
-        val safeIndex = slotIndex.coerceIn(0, 1)
-        if (slots[safeIndex] == null) return
-        syncUiSlotMetadata(selectedIndex = safeIndex)
+        if (slotIndex !in loadedSlots.indices) return
+        syncUiSlotMetadata(selectedIndex = slotIndex)
+    }
+
+    fun openA4Editor() {
+        if (loadedSlots.isEmpty()) return
+        _uiState.update { it.copy(isA4EditorOpen = true, snapGuideX = false, snapGuideY = false) }
+    }
+
+    fun closeA4Editor() {
+        _uiState.update { it.copy(isA4EditorOpen = false, snapGuideX = false, snapGuideY = false) }
     }
 
     fun setEditTool(tool: EditTool) {
@@ -208,33 +258,44 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     fun setSheetOrientation(orientation: SheetOrientation) {
         if (_uiState.value.sheetOrientation == orientation) return
         _uiState.update { it.copy(sheetOrientation = orientation) }
-        if (slots[0] != null && slots[1] != null) {
-            val (p1, p2) = SheetPhotoPlacement.twoStackedPair(orientation)
-            slots[0] = slots[0]?.let { it.copy(placement = it.placement.copy(centerX = p1.centerX, centerY = p1.centerY, frameWidthFraction = p1.frameWidthFraction)) }
-            slots[1] = slots[1]?.let { it.copy(placement = it.placement.copy(centerX = p2.centerX, centerY = p2.centerY, frameWidthFraction = p2.frameWidthFraction)) }
-        }
-        syncUiSlotMetadata(_uiState.value.selectedSlotIndex)
-        if (_uiState.value.hasAnyImage) {
-            schedulePreview(debounceMs = 0L)
+        if (loadedSlots.isNotEmpty()) {
+            applyLayoutPlacements(SheetPhotoPlacement.autoGrid(loadedSlots.size, orientation))
         }
     }
 
     fun arrangeTopBottom() {
-        val s0 = slots[0] ?: return
-        val s1 = slots[1] ?: return
-        val (p1, p2) = SheetPhotoPlacement.twoTopBottomPair()
-        slots[0] = s0.copy(placement = s0.placement.copy(centerX = p1.centerX, centerY = p1.centerY, frameWidthFraction = p1.frameWidthFraction))
-        slots[1] = s1.copy(placement = s1.placement.copy(centerX = p2.centerX, centerY = p2.centerY, frameWidthFraction = p2.frameWidthFraction))
-        syncUiSlotMetadata(_uiState.value.selectedSlotIndex)
-        schedulePreview(debounceMs = 0L)
+        if (loadedSlots.size < 2) return
+        applyLayoutPlacements(SheetPhotoPlacement.twoTopBottom())
     }
 
     fun arrangeSideBySide() {
-        val s0 = slots[0] ?: return
-        val s1 = slots[1] ?: return
-        val (p1, p2) = SheetPhotoPlacement.twoSideBySidePair()
-        slots[0] = s0.copy(placement = s0.placement.copy(centerX = p1.centerX, centerY = p1.centerY, frameWidthFraction = p1.frameWidthFraction))
-        slots[1] = s1.copy(placement = s1.placement.copy(centerX = p2.centerX, centerY = p2.centerY, frameWidthFraction = p2.frameWidthFraction))
+        if (loadedSlots.size < 2) return
+        applyLayoutPlacements(SheetPhotoPlacement.twoSideBySide())
+    }
+
+    fun arrangeThreeBalanced() {
+        if (loadedSlots.size < 3) return
+        applyLayoutPlacements(SheetPhotoPlacement.threeBalanced(_uiState.value.sheetOrientation))
+    }
+
+    fun arrangeGrid2x2() {
+        if (loadedSlots.size < 3) return
+        applyLayoutPlacements(SheetPhotoPlacement.grid2x2(_uiState.value.sheetOrientation))
+    }
+
+    private fun applyLayoutPlacements(placements: List<SheetPhotoPlacement>) {
+        val count = minOf(loadedSlots.size, placements.size)
+        for (i in 0 until count) {
+            val s = loadedSlots[i]
+            val p = placements[i]
+            loadedSlots[i] = s.copy(
+                placement = s.placement.copy(
+                    centerX = p.centerX,
+                    centerY = p.centerY,
+                    frameWidthFraction = p.frameWidthFraction
+                )
+            )
+        }
         syncUiSlotMetadata(_uiState.value.selectedSlotIndex)
         schedulePreview(debounceMs = 0L)
     }
@@ -253,8 +314,95 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateSelectedFrameWidth(fraction: Float) {
         updateSelectedPlacement(debounceMs = 16L) {
-            it.copy(frameWidthFraction = fraction.coerceIn(0.18f, 1.0f))
+            it.copy(frameWidthFraction = fraction.coerceIn(0.08f, 1.0f))
         }
+    }
+
+    fun applySelectedWidthMm(widthMm: Float) {
+        val idx = _uiState.value.selectedSlotIndex
+        val slot = loadedSlots.getOrNull(idx) ?: return
+        val state = _uiState.value
+        val (rotW, rotH) = slot.placement.rotatedSourceSize(slot.originalWidth, slot.originalHeight)
+        val (updated, wasClamped) = slot.placement.withWidthMm(
+            targetWidthMm = widthMm,
+            orientation = state.sheetOrientation,
+            effectiveBorderMm = state.settings.effectiveBorderMm,
+            srcW = rotW,
+            srcH = rotH
+        )
+        loadedSlots[idx] = slot.copy(placement = updated)
+        syncUiSlotMetadata(idx)
+        schedulePreview(debounceMs = 0L)
+        if (wasClamped) {
+            val size = _uiState.value.selectedSizeMm
+            if (size != null) {
+                _messages.tryEmit(
+                    String.format(
+                        Locale.US,
+                        "Ограничено областью печати A4: %.0f×%.0f мм",
+                        size.first,
+                        size.second
+                    )
+                )
+            }
+        }
+    }
+
+    fun applySelectedHeightMm(heightMm: Float) {
+        val idx = _uiState.value.selectedSlotIndex
+        val slot = loadedSlots.getOrNull(idx) ?: return
+        val state = _uiState.value
+        val (rotW, rotH) = slot.placement.rotatedSourceSize(slot.originalWidth, slot.originalHeight)
+        val (updated, wasClamped) = slot.placement.withHeightMm(
+            targetHeightMm = heightMm,
+            orientation = state.sheetOrientation,
+            effectiveBorderMm = state.settings.effectiveBorderMm,
+            srcW = rotW,
+            srcH = rotH
+        )
+        loadedSlots[idx] = slot.copy(placement = updated)
+        syncUiSlotMetadata(idx)
+        schedulePreview(debounceMs = 0L)
+        if (wasClamped) {
+            val size = _uiState.value.selectedSizeMm
+            if (size != null) {
+                _messages.tryEmit(
+                    String.format(
+                        Locale.US,
+                        "Ограничено областью печати A4: %.0f×%.0f мм",
+                        size.first,
+                        size.second
+                    )
+                )
+            }
+        }
+    }
+
+    fun setSelectedPreset(preset: PhotoPreset) {
+        val idx = _uiState.value.selectedSlotIndex
+        val slot = loadedSlots.getOrNull(idx) ?: return
+        loadedSlots[idx] = slot.copy(preset = preset)
+        // Keep tuning ink chip aligned when user selects a UV negative preset
+        val updatedSettings = preset.inkMode?.let {
+            _uiState.value.settings.copy(inkMode = it, viewMode = ViewMode.NEGATIVE)
+        } ?: _uiState.value.settings.copy(viewMode = ViewMode.NEGATIVE)
+        _uiState.update { it.copy(settings = updatedSettings) }
+        syncUiSlotMetadata(idx)
+        schedulePreview(debounceMs = 0L)
+    }
+
+    fun applyPresetToAll(preset: PhotoPreset) {
+        if (loadedSlots.isEmpty()) return
+        for (i in loadedSlots.indices) {
+            loadedSlots[i] = loadedSlots[i].copy(preset = preset)
+        }
+        val updatedSettings = preset.inkMode?.let {
+            _uiState.value.settings.copy(inkMode = it, viewMode = ViewMode.NEGATIVE)
+        } ?: _uiState.value.settings.copy(viewMode = ViewMode.NEGATIVE)
+        _uiState.update { it.copy(settings = updatedSettings) }
+        syncUiSlotMetadata(_uiState.value.selectedSlotIndex)
+        schedulePreview(debounceMs = 0L)
+        _messages.tryEmit("Пресет «${preset.shortLabel}» применён ко всем фото")
     }
 
     fun updateSelectedCropAspect(preset: CropAspectPreset) {
@@ -276,27 +424,42 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     /**
-     * Direct touch gesture on the A4 preview canvas.
-     * In POSITION mode: moves/resizes the selected photo on A4.
+     * Direct touch gesture on the A4 sheet canvas.
+     * In POSITION/SIZE mode: moves/resizes the selected photo on A4 with gentle center magnetic snap.
      * In CROP mode: pans/zooms the image inside its crop frame.
      */
     fun onCanvasTransform(dxFrac: Float, dyFrac: Float, zoomChange: Float) {
         val state = _uiState.value
         val idx = state.selectedSlotIndex
-        val slot = slots[idx] ?: return
+        val slot = loadedSlots.getOrNull(idx) ?: return
         val isMirrored = state.settings.viewMode == ViewMode.NEGATIVE && state.settings.mirrorHorizontal
         val visualDx = if (isMirrored) -dxFrac else dxFrac
 
-        if (state.editTool == EditTool.POSITION) {
+        if (state.editTool != EditTool.CROP) {
             val orientation = state.sheetOrientation
             val geo = orientation.exportGeometry(state.settings.printDpi)
             val borderPx = borderPixelsAtDpi(state.settings.effectiveBorderMm, geo.effectiveDpi)
             val (rotW, rotH) = slot.placement.rotatedSourceSize(slot.originalWidth, slot.originalHeight)
 
-            val newWidthFrac = (slot.placement.frameWidthFraction * zoomChange).coerceIn(0.18f, 1.0f)
+            val newWidthFrac = (slot.placement.frameWidthFraction * zoomChange).coerceIn(0.08f, 1.0f)
+            var rawCx = slot.placement.centerX + visualDx
+            var rawCy = slot.placement.centerY + dyFrac
+
+            // Gentle magnetic snap to A4 sheet centerlines (±1.2%)
+            var snappedX = false
+            var snappedY = false
+            if (abs(rawCx - 0.5f) < 0.012f) {
+                rawCx = 0.5f
+                snappedX = true
+            }
+            if (abs(rawCy - 0.5f) < 0.012f) {
+                rawCy = 0.5f
+                snappedY = true
+            }
+
             val candidate = slot.placement.copy(
-                centerX = slot.placement.centerX + visualDx,
-                centerY = slot.placement.centerY + dyFrac,
+                centerX = rawCx,
+                centerY = rawCy,
                 frameWidthFraction = newWidthFrac
             )
             val resolved = candidate.resolveOnSheet(
@@ -306,22 +469,22 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
                 srcW = rotW,
                 srcH = rotH
             )
-            slots[idx] = slot.copy(
+            loadedSlots[idx] = slot.copy(
                 placement = candidate.copy(
                     centerX = resolved.clampedCenterX,
                     centerY = resolved.clampedCenterY
                 )
             )
+            _uiState.update { it.copy(snapGuideX = snappedX, snapGuideY = snappedY) }
             syncUiSlotMetadata(idx)
             schedulePreview(debounceMs = 0L)
         } else {
             val p = slot.placement
             val newZoom = (p.cropZoom * zoomChange).coerceIn(1f, 3.5f)
-            // Dragging right moves image right -> crop window shifts left
             val panScale = 2.0f / newZoom.coerceAtLeast(1f)
             val newPanX = (p.cropPanX - visualDx * panScale).coerceIn(-1f, 1f)
             val newPanY = (p.cropPanY - dyFrac * panScale).coerceIn(-1f, 1f)
-            slots[idx] = slot.copy(
+            loadedSlots[idx] = slot.copy(
                 placement = p.copy(
                     cropZoom = newZoom,
                     cropPanX = newPanX,
@@ -333,13 +496,17 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun clearSnapGuides() {
+        _uiState.update { it.copy(snapGuideX = false, snapGuideY = false) }
+    }
+
     private fun updateSelectedPlacement(
         debounceMs: Long,
         transform: (SheetPhotoPlacement) -> SheetPhotoPlacement
     ) {
         val idx = _uiState.value.selectedSlotIndex
-        val slot = slots[idx] ?: return
-        slots[idx] = slot.copy(placement = transform(slot.placement))
+        val slot = loadedSlots.getOrNull(idx) ?: return
+        loadedSlots[idx] = slot.copy(placement = transform(slot.placement))
         syncUiSlotMetadata(idx)
         schedulePreview(debounceMs)
     }
@@ -351,7 +518,15 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateViewMode(mode: ViewMode) = updateSettings(0L) { it.copy(viewMode = mode) }
     fun updatePrintDpi(dpi: PrintDpi) = updateSettings(0L) { it.copy(printDpi = dpi) }
-    fun updateInkMode(mode: InkMode) = updateSettings(0L) { it.copy(inkMode = mode) }
+
+    fun updateInkMode(mode: InkMode) {
+        val idx = _uiState.value.selectedSlotIndex
+        if (idx in loadedSlots.indices) {
+            loadedSlots[idx] = loadedSlots[idx].copy(preset = mode.toPhotoPreset())
+        }
+        updateSettings(0L) { it.copy(inkMode = mode, viewMode = ViewMode.NEGATIVE) }
+    }
+
     fun toggleAutoLevels(enabled: Boolean) = updateSettings(0L) { it.copy(autoLevels = enabled) }
     fun toggleSharpen(enabled: Boolean) = updateSettings(0L) { it.copy(sharpenEnabled = enabled) }
     fun updateSharpenAmount(value: Float) = updateSettings(60L) { it.copy(sharpenAmount = value) }
@@ -365,6 +540,10 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     fun updateMaxDensity(value: Float) = updateSettings(60L) { it.copy(maxDensity = value) }
 
     fun resetToAuto() {
+        val idx = _uiState.value.selectedSlotIndex
+        if (idx in loadedSlots.indices) {
+            loadedSlots[idx] = loadedSlots[idx].copy(preset = PhotoPreset.DYE_BOOST)
+        }
         updateSettings(0L) { it.resetTuning() }
         _messages.tryEmit("Параметры сброшены на авто-пресет (UV Dye Boost, 100%)")
     }
@@ -379,28 +558,24 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         _uiState.update { it.copy(settings = transform(it.settings)) }
         syncUiSlotMetadata(_uiState.value.selectedSlotIndex)
-        if (_uiState.value.hasAnyImage) {
+        if (loadedSlots.isNotEmpty()) {
             schedulePreview(debounceMs)
         }
     }
 
     private fun syncUiSlotMetadata(selectedIndex: Int) {
         val state = _uiState.value
-        val validIdx = when {
-            slots[selectedIndex] != null -> selectedIndex
-            slots[0] != null -> 0
-            slots[1] != null -> 1
-            else -> 0
-        }
-        val sel = slots[validIdx]
+        val validIdx = if (loadedSlots.isEmpty()) 0 else selectedIndex.coerceIn(0, loadedSlots.lastIndex)
         val orientation = state.sheetOrientation
         val geo = orientation.exportGeometry(state.settings.printDpi)
         val borderPx = borderPixelsAtDpi(state.settings.effectiveBorderMm, geo.effectiveDpi)
         val isMirrored = state.settings.viewMode == ViewMode.NEGATIVE && state.settings.mirrorHorizontal
 
-        val overlays = ArrayList<SlotOverlayRect>(2)
-        for (i in 0..1) {
-            val s = slots[i] ?: continue
+        val summaries = ArrayList<SlotSummary>(loadedSlots.size)
+        val overlays = ArrayList<SlotOverlayRect>(loadedSlots.size)
+
+        for (i in loadedSlots.indices) {
+            val s = loadedSlots[i]
             val (rotW, rotH) = s.placement.rotatedSourceSize(s.originalWidth, s.originalHeight)
             val resolved = s.placement.resolveOnSheet(
                 sheetW = geo.widthPx,
@@ -414,29 +589,45 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
             } else {
                 resolved.destRect
             }
+            val (wMm, hMm) = s.placement.physicalSizeMm(
+                orientation,
+                state.settings.effectiveBorderMm,
+                rotW,
+                rotH
+            )
+            summaries.add(
+                SlotSummary(
+                    slotIndex = i,
+                    thumbnail = s.previewBitmap,
+                    preset = s.preset,
+                    widthMm = wMm,
+                    heightMm = hMm
+                )
+            )
             overlays.add(
                 SlotOverlayRect(
                     slotIndex = i,
                     leftFrac = rect.left / geo.widthPx.toFloat(),
                     topFrac = rect.top / geo.heightPx.toFloat(),
                     rightFrac = rect.right / geo.widthPx.toFloat(),
-                    bottomFrac = rect.bottom / geo.heightPx.toFloat()
+                    bottomFrac = rect.bottom / geo.heightPx.toFloat(),
+                    widthMm = wMm,
+                    heightMm = hMm,
+                    preset = s.preset
                 )
             )
         }
 
-        val physSize = sel?.let {
-            val (rotW, rotH) = it.placement.rotatedSourceSize(it.originalWidth, it.originalHeight)
-            it.placement.physicalSizeCm(orientation, state.settings.effectiveBorderMm, rotW, rotH)
-        }
+        val selSummary = summaries.getOrNull(validIdx)
+        val selSlot = loadedSlots.getOrNull(validIdx)
 
         _uiState.update {
             it.copy(
-                hasPhoto1 = slots[0] != null,
-                hasPhoto2 = slots[1] != null,
+                slotSummaries = summaries,
                 selectedSlotIndex = validIdx,
-                selectedPlacement = sel?.placement ?: SheetPhotoPlacement.singleCentered(),
-                selectedPhysicalSizeCm = physSize,
+                selectedPlacement = selSlot?.placement ?: SheetPhotoPlacement.singleCentered(),
+                selectedPreset = selSlot?.preset ?: PhotoPreset.DYE_BOOST,
+                selectedSizeMm = selSummary?.let { s -> s.widthMm to s.heightMm },
                 slotOverlays = overlays,
                 exportWidthPx = geo.widthPx,
                 exportHeightPx = geo.heightPx,
@@ -447,16 +638,15 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun schedulePreview(debounceMs: Long) {
-        val activeSlots = (0..1).mapNotNull { idx ->
-            slots[idx]?.let { s ->
-                PreviewSlotInput(
-                    id = s.id,
-                    sourceBitmap = s.previewBitmap,
-                    origWidth = s.originalWidth,
-                    origHeight = s.originalHeight,
-                    placement = s.placement
-                )
-            }
+        val activeSlots = loadedSlots.map { s ->
+            PreviewSlotInput(
+                id = s.id,
+                sourceBitmap = s.previewBitmap,
+                origWidth = s.originalWidth,
+                origHeight = s.originalHeight,
+                placement = s.placement,
+                preset = s.preset
+            )
         }
         if (activeSlots.isEmpty()) return
 
@@ -501,9 +691,7 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun saveHighResPng() {
-        val exportSlots = (0..1).mapNotNull { idx ->
-            slots[idx]?.let { ExportSlotInput(it.cacheFile, it.placement) }
-        }
+        val exportSlots = loadedSlots.map { ExportSlotInput(it.cacheFile, it.placement, it.preset) }
         if (exportSlots.isEmpty() || _uiState.value.isSaving) return
 
         val settings = _uiState.value.settings
@@ -544,9 +732,7 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun printNegative(activity: Activity) {
-        val exportSlots = (0..1).mapNotNull { idx ->
-            slots[idx]?.let { ExportSlotInput(it.cacheFile, it.placement) }
-        }
+        val exportSlots = loadedSlots.map { ExportSlotInput(it.cacheFile, it.placement, it.preset) }
         if (exportSlots.isEmpty() || _uiState.value.isPrinting) return
 
         val settings = _uiState.value.settings
@@ -578,9 +764,9 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         super.onCleared()
-        for (i in 0..1) {
-            slots[i]?.cacheFile?.let { file ->
-                if (file.exists()) file.delete()
+        for (slot in loadedSlots) {
+            if (slot.cacheFile.exists()) {
+                slot.cacheFile.delete()
             }
         }
     }
