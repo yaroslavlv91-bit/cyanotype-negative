@@ -11,10 +11,13 @@ const val REGISTRATION_MIN_BORDER_MM = 6f
 const val MAX_PREVIEW_PX = 1280
 
 // Safe upper bound for ARGB_8888 bitmap allocation on mobile devices (~72 MP ≈ 288 MB bitmap)
-// Keeps 10x15, 13x18, A5 at 1200 DPI and A4 at 600/720 DPI at exact requested DPI,
-// while safely capping A4 @ 1200 DPI (139 MP) to prevent OOM.
 const val SAFE_MAX_EXPORT_PIXELS = 72_000_000L
 const val MAX_ORIGINAL_FORMAT_EXPORT_PX = 7200
+
+enum class AppTab(val label: String) {
+    SHEET("Лист A4"),
+    PROCESS("Обработка")
+}
 
 enum class ViewMode(val label: String) {
     NEGATIVE("Негатив"),
@@ -39,17 +42,13 @@ enum class InkMode(
     val label: String,
     val description: String
 ) {
-    DYE_BOOST(
-        label = "UV Dye Boost",
-        description = "Максимум жёлтого/оранжевого под водные чернила"
-    ),
     BW(
         label = "Ч/Б негатив",
         description = "Нейтральные чёрные чернила"
     ),
-    UV_OLIVE(
-        label = "UV Оливковый",
-        description = "Макс. защита 365–400 нм"
+    DYE_BOOST(
+        label = "UV Dye Boost",
+        description = "Максимум жёлтого/оранжевого под водные чернила"
     ),
     UV_AMBER(
         label = "UV Янтарный",
@@ -57,9 +56,8 @@ enum class InkMode(
     );
 
     fun toPhotoPreset(): PhotoPreset = when (this) {
-        DYE_BOOST -> PhotoPreset.DYE_BOOST
         BW -> PhotoPreset.BW
-        UV_OLIVE -> PhotoPreset.UV_OLIVE
+        DYE_BOOST -> PhotoPreset.DYE_BOOST
         UV_AMBER -> PhotoPreset.UV_AMBER
     }
 
@@ -80,11 +78,6 @@ enum class InkMode(
                 g = c
                 b = c
             }
-            UV_OLIVE -> {
-                r = ((1f - d * 0.72f) * 255f).roundToInt().coerceIn(0, 255)
-                g = ((1f - d * 0.64f) * 255f).roundToInt().coerceIn(0, 255)
-                b = ((1f - d * 0.98f) * 255f).roundToInt().coerceIn(0, 255)
-            }
             UV_AMBER -> {
                 r = ((1f - d * 0.42f) * 255f).roundToInt().coerceIn(0, 255)
                 g = ((1f - d * 0.72f) * 255f).roundToInt().coerceIn(0, 255)
@@ -102,12 +95,12 @@ enum class PhotoPreset(
     val inkMode: InkMode?,
     val renderMode: ViewMode
 ) {
-    DYE_BOOST(
-        label = "UV Dye Boost",
-        shortLabel = "Dye Boost",
-        description = "Максимум жёлтого/оранжевого под водные чернила",
-        inkMode = InkMode.DYE_BOOST,
-        renderMode = ViewMode.NEGATIVE
+    ORIGINAL(
+        label = "Оригинал",
+        shortLabel = "Оригинал",
+        description = "Без обработки (для готовых негативов и исходников)",
+        inkMode = null,
+        renderMode = ViewMode.ORIGINAL
     ),
     BW(
         label = "Ч/Б негатив",
@@ -116,11 +109,11 @@ enum class PhotoPreset(
         inkMode = InkMode.BW,
         renderMode = ViewMode.NEGATIVE
     ),
-    UV_OLIVE(
-        label = "UV Оливковый",
-        shortLabel = "Оливковый",
-        description = "Макс. защита 365–400 нм",
-        inkMode = InkMode.UV_OLIVE,
+    DYE_BOOST(
+        label = "UV Dye Boost",
+        shortLabel = "Dye Boost",
+        description = "Максимум жёлтого/оранжевого под водные чернила",
+        inkMode = InkMode.DYE_BOOST,
         renderMode = ViewMode.NEGATIVE
     ),
     UV_AMBER(
@@ -136,13 +129,6 @@ enum class PhotoPreset(
         description = "Позитив в оттенках берлинской лазури",
         inkMode = null,
         renderMode = ViewMode.SIMULATION
-    ),
-    ORIGINAL(
-        label = "Оригинал",
-        shortLabel = "Оригинал",
-        description = "Исходное цветное фото без обработки",
-        inkMode = null,
-        renderMode = ViewMode.ORIGINAL
     )
 }
 
@@ -217,13 +203,13 @@ data class NegativeSettings(
     val contrast: Float = 1.12f,
     val shadowLift: Float = 0.04f,
     val invert: Boolean = true,
-    val mirrorHorizontal: Boolean = true,
+    val mirrorHorizontal: Boolean = false,
     val inkMode: InkMode = InkMode.DYE_BOOST,
     val whiteBorder: Boolean = false,
     val addRegistrationMarks: Boolean = true,
     val maxDensity: Float = 1.0f,
     val printDpi: PrintDpi = PrintDpi.DPI_600,
-    val printFormat: PrintFormat = PrintFormat.ORIGINAL,
+    val printFormat: PrintFormat = PrintFormat.A4,
     val viewMode: ViewMode = ViewMode.NEGATIVE
 ) {
     val effectiveBorderMm: Float
@@ -234,6 +220,10 @@ data class NegativeSettings(
         }
 
     fun resetTuning(): NegativeSettings = NegativeSettings(
+        mirrorHorizontal = this.mirrorHorizontal,
+        whiteBorder = this.whiteBorder,
+        addRegistrationMarks = this.addRegistrationMarks,
+        inkMode = this.inkMode,
         printFormat = this.printFormat,
         printDpi = this.printDpi,
         viewMode = this.viewMode
@@ -249,10 +239,6 @@ data class NegativeSettings(
                 contrast == defaults.contrast &&
                 shadowLift == defaults.shadowLift &&
                 invert == defaults.invert &&
-                mirrorHorizontal == defaults.mirrorHorizontal &&
-                inkMode == defaults.inkMode &&
-                whiteBorder == defaults.whiteBorder &&
-                addRegistrationMarks == defaults.addRegistrationMarks &&
                 maxDensity == defaults.maxDensity
         }
 }

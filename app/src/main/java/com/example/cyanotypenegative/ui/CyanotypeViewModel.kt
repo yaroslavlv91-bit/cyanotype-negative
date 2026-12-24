@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.cyanotypenegative.model.AppTab
 import com.example.cyanotypenegative.model.CropAspectPreset
 import com.example.cyanotypenegative.model.EditTool
 import com.example.cyanotypenegative.model.InkMode
@@ -73,10 +74,11 @@ data class SlotOverlayRect(
 )
 
 data class CyanotypeUiState(
+    val activeTab: AppTab = AppTab.SHEET,
     val slotSummaries: List<SlotSummary> = emptyList(),
     val selectedSlotIndex: Int = 0,
     val selectedPlacement: SheetPhotoPlacement = SheetPhotoPlacement.singleCentered(),
-    val selectedPreset: PhotoPreset = PhotoPreset.DYE_BOOST,
+    val selectedPreset: PhotoPreset = PhotoPreset.ORIGINAL,
     val selectedSizeMm: Pair<Float, Float>? = null,
     val slotOverlays: List<SlotOverlayRect> = emptyList(),
     val sheetOrientation: SheetOrientation = SheetOrientation.PORTRAIT,
@@ -93,7 +95,7 @@ data class CyanotypeUiState(
     val isProcessing: Boolean = false,
     val isSaving: Boolean = false,
     val isPrinting: Boolean = false,
-    val tuningExpanded: Boolean = false
+    val tuningExpanded: Boolean = true
 ) {
     val photoCount: Int get() = slotSummaries.size
     val hasAnyImage: Boolean get() = slotSummaries.isNotEmpty()
@@ -113,6 +115,10 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     private val cacheMutex = Mutex()
     private var nextSlotId = 1
     private var previewJob: Job? = null
+
+    fun setActiveTab(tab: AppTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
 
     fun nextFreeSlotIndex(): Int =
         if (loadedSlots.size < MAX_PHOTO_SLOTS) loadedSlots.size else _uiState.value.selectedSlotIndex
@@ -163,7 +169,8 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                     targetIndex = slotIndex
                 } else {
-                    val newPreset = _uiState.value.settings.inkMode.toPhotoPreset()
+                    // No automatic processing on upload: keep ready negatives untouched by default
+                    val newPreset = PhotoPreset.ORIGINAL
                     val newCount = loadedSlots.size + 1
                     val autoPlacements = SheetPhotoPlacement.autoGrid(newCount, orientation)
 
@@ -540,12 +547,8 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
     fun updateMaxDensity(value: Float) = updateSettings(60L) { it.copy(maxDensity = value) }
 
     fun resetToAuto() {
-        val idx = _uiState.value.selectedSlotIndex
-        if (idx in loadedSlots.indices) {
-            loadedSlots[idx] = loadedSlots[idx].copy(preset = PhotoPreset.DYE_BOOST)
-        }
         updateSettings(0L) { it.resetTuning() }
-        _messages.tryEmit("Параметры сброшены на авто-пресет (UV Dye Boost, 100%)")
+        _messages.tryEmit("Тон и резкость сброшены на базовые значения")
     }
 
     fun toggleTuningExpanded() {
@@ -626,7 +629,7 @@ class CyanotypeViewModel(application: Application) : AndroidViewModel(applicatio
                 slotSummaries = summaries,
                 selectedSlotIndex = validIdx,
                 selectedPlacement = selSlot?.placement ?: SheetPhotoPlacement.singleCentered(),
-                selectedPreset = selSlot?.preset ?: PhotoPreset.DYE_BOOST,
+                selectedPreset = selSlot?.preset ?: PhotoPreset.ORIGINAL,
                 selectedSizeMm = selSummary?.let { s -> s.widthMm to s.heightMm },
                 slotOverlays = overlays,
                 exportWidthPx = geo.widthPx,

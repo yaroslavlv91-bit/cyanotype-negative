@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
                 CyanotypeScreen(
                     state = state,
                     snackbarHostState = snackbarHostState,
+                    onTabSelected = vm::setActiveTab,
                     onPickPhotoForSlot = openPrimaryPicker,
                     onPickPhotoFallbackForSlot = openFallbackPicker,
                     onAddPhoto = { openPrimaryPicker(vm.nextFreeSlotIndex()) },

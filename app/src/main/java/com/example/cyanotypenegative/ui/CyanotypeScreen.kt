@@ -40,6 +40,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -49,6 +50,8 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FilterCenterFocus
+import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.HighQuality
@@ -83,6 +86,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -134,6 +140,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.cyanotypenegative.R
+import com.example.cyanotypenegative.model.AppTab
 import com.example.cyanotypenegative.model.CropAspectPreset
 import com.example.cyanotypenegative.model.EditTool
 import com.example.cyanotypenegative.model.InkMode
@@ -148,7 +155,6 @@ import com.example.cyanotypenegative.ui.theme.CyanotypeBlue
 import com.example.cyanotypenegative.ui.theme.DarkroomBackdrop
 import com.example.cyanotypenegative.ui.theme.DyeBoostSwatch
 import com.example.cyanotypenegative.ui.theme.NeutralInkSwatch
-import com.example.cyanotypenegative.ui.theme.OliveSwatch
 import com.example.cyanotypenegative.ui.theme.PrussianBlue
 import com.example.cyanotypenegative.ui.theme.PrussianDeep
 import com.example.cyanotypenegative.ui.theme.SelectionBlue
@@ -158,12 +164,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private fun presetSwatchColor(preset: PhotoPreset): Color = when (preset) {
-    PhotoPreset.DYE_BOOST -> DyeBoostSwatch
+    PhotoPreset.ORIGINAL -> Color(0xFF43A047)
     PhotoPreset.BW -> NeutralInkSwatch
-    PhotoPreset.UV_OLIVE -> OliveSwatch
+    PhotoPreset.DYE_BOOST -> DyeBoostSwatch
     PhotoPreset.UV_AMBER -> AmberSwatch
     PhotoPreset.SIMULATION -> CyanotypeBlue
-    PhotoPreset.ORIGINAL -> Color(0xFF43A047)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -171,6 +176,7 @@ private fun presetSwatchColor(preset: PhotoPreset): Color = when (preset) {
 fun CyanotypeScreen(
     state: CyanotypeUiState,
     snackbarHostState: SnackbarHostState,
+    onTabSelected: (AppTab) -> Unit,
     onPickPhotoForSlot: (Int) -> Unit,
     onPickPhotoFallbackForSlot: (Int) -> Unit,
     onAddPhoto: () -> Unit,
@@ -247,8 +253,13 @@ fun CyanotypeScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val subtitle = if (state.activeTab == AppTab.SHEET) {
+                                "Лист A4 · $activeDpi DPI · без автообработки"
+                            } else {
+                                "Обработка · ${state.selectedPreset.shortLabel}"
+                            }
                             Text(
-                                text = "Лист A4 · $activeDpi DPI · ${state.selectedPreset.shortLabel}",
+                                text = subtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -285,6 +296,35 @@ fun CyanotypeScreen(
                     }
                 }
             )
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = Color.White,
+                tonalElevation = 3.dp
+            ) {
+                NavigationBarItem(
+                    selected = state.activeTab == AppTab.SHEET,
+                    onClick = { onTabSelected(AppTab.SHEET) },
+                    icon = { Icon(Icons.Rounded.ViewQuilt, contentDescription = null) },
+                    label = { Text(AppTab.SHEET.label, fontWeight = FontWeight.Medium) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                )
+                NavigationBarItem(
+                    selected = state.activeTab == AppTab.PROCESS,
+                    onClick = { onTabSelected(AppTab.PROCESS) },
+                    icon = { Icon(Icons.Rounded.AutoFixHigh, contentDescription = null) },
+                    label = { Text(AppTab.PROCESS.label, fontWeight = FontWeight.Medium) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                )
+            }
         }
     ) { innerPadding ->
         Column(
@@ -302,74 +342,59 @@ fun CyanotypeScreen(
                     onPickPhotoFallback = { onPickPhotoFallbackForSlot(0) }
                 )
             } else {
-                CompactA4PreviewCard(
-                    state = state,
-                    onOpenEditor = onOpenA4Editor,
-                    onToggleOrientation = {
-                        val next = if (state.sheetOrientation == SheetOrientation.PORTRAIT) {
-                            SheetOrientation.LANDSCAPE
-                        } else {
-                            SheetOrientation.PORTRAIT
-                        }
-                        onSheetOrientationChange(next)
+                when (state.activeTab) {
+                    AppTab.SHEET -> {
+                        SheetTabContent(
+                            state = state,
+                            onOpenA4Editor = onOpenA4Editor,
+                            onAddPhoto = onAddPhoto,
+                            onSelectSlot = onSelectSlot,
+                            onSheetOrientationChange = onSheetOrientationChange,
+                            onMirrorChange = onMirrorChange,
+                            onRegistrationMarksChange = onRegistrationMarksChange,
+                            onWhiteBorderChange = onWhiteBorderChange,
+                            onApplyWidthMm = onApplyWidthMm,
+                            onApplyHeightMm = onApplyHeightMm,
+                            onRotate90 = onRotateSelected90,
+                            onReplace = { onPickPhotoForSlot(state.selectedSlotIndex) },
+                            onRemove = { onRemoveSlot(state.selectedSlotIndex) },
+                            onSelectDpi = onPrintDpiChange,
+                            onSaveClick = onSaveClick,
+                            onPrintClick = onPrintClick
+                        )
                     }
-                )
 
-                PhotoSlotsStrip(
-                    summaries = state.slotSummaries,
-                    selectedIndex = state.selectedSlotIndex,
-                    canAddMore = state.canAddMore,
-                    onSelectSlot = onSelectSlot,
-                    onAddPhoto = onAddPhoto
-                )
-
-                ActivePhotoStudioCard(
-                    state = state,
-                    onOpenA4Editor = onOpenA4Editor,
-                    onPresetSelected = onPresetSelected,
-                    onApplyPresetToAll = onApplyPresetToAll,
-                    onApplyWidthMm = onApplyWidthMm,
-                    onApplyHeightMm = onApplyHeightMm,
-                    onRotate90 = onRotateSelected90,
-                    onReplace = { onPickPhotoForSlot(state.selectedSlotIndex) },
-                    onRemove = { onRemoveSlot(state.selectedSlotIndex) }
-                )
-
-                ViewModeCard(
-                    selectedMode = state.settings.viewMode,
-                    onSelect = onViewModeChange
-                )
-
-                ExportStudioCard(
-                    state = state,
-                    onSelectDpi = onPrintDpiChange,
-                    onSaveClick = onSaveClick,
-                    onPrintClick = onPrintClick
-                )
-
-                TuningPanel(
-                    expanded = state.tuningExpanded,
-                    settings = state.settings,
-                    onToggleExpanded = onToggleTuning,
-                    onResetAuto = onResetAuto,
-                    onInkModeChange = onInkModeChange,
-                    onAutoLevelsChange = onAutoLevelsChange,
-                    onSharpenToggle = onSharpenToggle,
-                    onSharpenAmountChange = onSharpenAmountChange,
-                    onGammaChange = onGammaChange,
-                    onContrastChange = onContrastChange,
-                    onShadowLiftChange = onShadowLiftChange,
-                    onInvertChange = onInvertChange,
-                    onMirrorChange = onMirrorChange,
-                    onWhiteBorderChange = onWhiteBorderChange,
-                    onRegistrationMarksChange = onRegistrationMarksChange,
-                    onMaxDensityChange = onMaxDensityChange
-                )
+                    AppTab.PROCESS -> {
+                        ProcessTabContent(
+                            state = state,
+                            onOpenA4Editor = onOpenA4Editor,
+                            onAddPhoto = onAddPhoto,
+                            onSelectSlot = onSelectSlot,
+                            onSheetOrientationChange = onSheetOrientationChange,
+                            onPresetSelected = onPresetSelected,
+                            onApplyPresetToAll = onApplyPresetToAll,
+                            onViewModeChange = onViewModeChange,
+                            onToggleTuning = onToggleTuning,
+                            onResetAuto = onResetAuto,
+                            onInkModeChange = onInkModeChange,
+                            onAutoLevelsChange = onAutoLevelsChange,
+                            onSharpenToggle = onSharpenToggle,
+                            onSharpenAmountChange = onSharpenAmountChange,
+                            onGammaChange = onGammaChange,
+                            onContrastChange = onContrastChange,
+                            onShadowLiftChange = onShadowLiftChange,
+                            onInvertChange = onInvertChange,
+                            onMaxDensityChange = onMaxDensityChange
+                        )
+                    }
+                }
             }
 
-            OhpPrintTipsCard()
+            if (state.activeTab == AppTab.SHEET) {
+                OhpPrintTipsCard()
+            }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
         }
     }
 
@@ -382,6 +407,8 @@ fun CyanotypeScreen(
             onRemoveSlot = onRemoveSlot,
             onReplaceSlot = { onPickPhotoForSlot(state.selectedSlotIndex) },
             onSheetOrientationChange = onSheetOrientationChange,
+            onMirrorToggle = { onMirrorChange(!state.settings.mirrorHorizontal) },
+            onMarksToggle = { onRegistrationMarksChange(!state.settings.addRegistrationMarks) },
             onEditToolChange = onEditToolChange,
             onCanvasTransform = onCanvasTransform,
             onTransformEnded = onTransformEnded,
@@ -394,12 +421,291 @@ fun CyanotypeScreen(
             onFrameWidthChange = onFrameWidthChange,
             onApplyWidthMm = onApplyWidthMm,
             onApplyHeightMm = onApplyHeightMm,
-            onPresetSelected = onPresetSelected,
-            onApplyPresetToAll = onApplyPresetToAll,
             onCropAspectChange = onCropAspectChange,
             onCropZoomChange = onCropZoomChange,
             onResetSelectedCrop = onResetSelectedCrop
         )
+    }
+}
+
+@Composable
+private fun SheetTabContent(
+    state: CyanotypeUiState,
+    onOpenA4Editor: () -> Unit,
+    onAddPhoto: () -> Unit,
+    onSelectSlot: (Int) -> Unit,
+    onSheetOrientationChange: (SheetOrientation) -> Unit,
+    onMirrorChange: (Boolean) -> Unit,
+    onRegistrationMarksChange: (Boolean) -> Unit,
+    onWhiteBorderChange: (Boolean) -> Unit,
+    onApplyWidthMm: (Float) -> Unit,
+    onApplyHeightMm: (Float) -> Unit,
+    onRotate90: () -> Unit,
+    onReplace: () -> Unit,
+    onRemove: () -> Unit,
+    onSelectDpi: (PrintDpi) -> Unit,
+    onSaveClick: () -> Unit,
+    onPrintClick: () -> Unit
+) {
+    CompactA4PreviewCard(
+        state = state,
+        onOpenEditor = onOpenA4Editor,
+        onToggleOrientation = {
+            val next = if (state.sheetOrientation == SheetOrientation.PORTRAIT) {
+                SheetOrientation.LANDSCAPE
+            } else {
+                SheetOrientation.PORTRAIT
+            }
+            onSheetOrientationChange(next)
+        }
+    )
+
+    PhotoSlotsStrip(
+        summaries = state.slotSummaries,
+        selectedIndex = state.selectedSlotIndex,
+        canAddMore = state.canAddMore,
+        showPresetDots = false,
+        onSelectSlot = onSelectSlot,
+        onAddPhoto = onAddPhoto
+    )
+
+    // Prominent Mirror + Centering Marks controls right on the main A4 page!
+    SheetQuickToolsCard(
+        settings = state.settings,
+        onMirrorChange = onMirrorChange,
+        onRegistrationMarksChange = onRegistrationMarksChange,
+        onWhiteBorderChange = onWhiteBorderChange
+    )
+
+    // Active Photo sizing & layout actions (no processing controls here!)
+    ActivePhotoLayoutCard(
+        state = state,
+        onOpenA4Editor = onOpenA4Editor,
+        onApplyWidthMm = onApplyWidthMm,
+        onApplyHeightMm = onApplyHeightMm,
+        onRotate90 = onRotate90,
+        onReplace = onReplace,
+        onRemove = onRemove
+    )
+
+    ExportStudioCard(
+        state = state,
+        onSelectDpi = onSelectDpi,
+        onSaveClick = onSaveClick,
+        onPrintClick = onPrintClick
+    )
+}
+
+@Composable
+private fun ProcessTabContent(
+    state: CyanotypeUiState,
+    onOpenA4Editor: () -> Unit,
+    onAddPhoto: () -> Unit,
+    onSelectSlot: (Int) -> Unit,
+    onSheetOrientationChange: (SheetOrientation) -> Unit,
+    onPresetSelected: (PhotoPreset) -> Unit,
+    onApplyPresetToAll: (PhotoPreset) -> Unit,
+    onViewModeChange: (ViewMode) -> Unit,
+    onToggleTuning: () -> Unit,
+    onResetAuto: () -> Unit,
+    onInkModeChange: (InkMode) -> Unit,
+    onAutoLevelsChange: (Boolean) -> Unit,
+    onSharpenToggle: (Boolean) -> Unit,
+    onSharpenAmountChange: (Float) -> Unit,
+    onGammaChange: (Float) -> Unit,
+    onContrastChange: (Float) -> Unit,
+    onShadowLiftChange: (Float) -> Unit,
+    onInvertChange: (Boolean) -> Unit,
+    onMaxDensityChange: (Float) -> Unit
+) {
+    val slotNum = state.selectedSlotIndex + 1
+
+    CompactA4PreviewCard(
+        state = state,
+        onOpenEditor = onOpenA4Editor,
+        onToggleOrientation = {
+            val next = if (state.sheetOrientation == SheetOrientation.PORTRAIT) {
+                SheetOrientation.LANDSCAPE
+            } else {
+                SheetOrientation.PORTRAIT
+            }
+            onSheetOrientationChange(next)
+        }
+    )
+
+    PhotoSlotsStrip(
+        summaries = state.slotSummaries,
+        selectedIndex = state.selectedSlotIndex,
+        canAddMore = state.canAddMore,
+        showPresetDots = true,
+        onSelectSlot = onSelectSlot,
+        onAddPhoto = onAddPhoto
+    )
+
+    // Per-photo Basic Presets Card (without Olive)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Пресет для фото $slotNum",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                if (state.photoCount > 1) {
+                    TextButton(
+                        onClick = { onApplyPresetToAll(state.selectedPreset) },
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Icon(Icons.Rounded.DoneAll, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Ко всем", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            PresetChipStrip(
+                selectedPreset = state.selectedPreset,
+                onPresetSelected = onPresetSelected
+            )
+
+            Text(
+                text = state.selectedPreset.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+
+    ViewModeCard(
+        selectedMode = state.settings.viewMode,
+        onSelect = onViewModeChange
+    )
+
+    TuningPanel(
+        expanded = state.tuningExpanded,
+        settings = state.settings,
+        selectedSlotNum = slotNum,
+        isSelectedOriginal = state.selectedPreset == PhotoPreset.ORIGINAL,
+        onToggleExpanded = onToggleTuning,
+        onResetAuto = onResetAuto,
+        onInkModeChange = onInkModeChange,
+        onAutoLevelsChange = onAutoLevelsChange,
+        onSharpenToggle = onSharpenToggle,
+        onSharpenAmountChange = onSharpenAmountChange,
+        onGammaChange = onGammaChange,
+        onContrastChange = onContrastChange,
+        onShadowLiftChange = onShadowLiftChange,
+        onInvertChange = onInvertChange,
+        onMaxDensityChange = onMaxDensityChange
+    )
+}
+
+@Composable
+private fun SheetQuickToolsCard(
+    settings: NegativeSettings,
+    onMirrorChange: (Boolean) -> Unit,
+    onRegistrationMarksChange: (Boolean) -> Unit,
+    onWhiteBorderChange: (Boolean) -> Unit
+) {
+    val activeDpi = settings.printDpi.value
+    val borderMm = settings.effectiveBorderMm.roundToInt()
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (settings.mirrorHorizontal) {
+                    Button(
+                        onClick = { onMirrorChange(false) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Flip, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Зеркало: ВКЛ", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onMirrorChange(true) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Flip, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Отзеркалить", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
+                if (settings.addRegistrationMarks) {
+                    Button(
+                        onClick = { onRegistrationMarksChange(false) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.FilterCenterFocus, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Метки: ВКЛ", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onRegistrationMarksChange(true) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.FilterCenterFocus, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Метки: ВЫКЛ", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+
+            ToggleRow(
+                title = "Белая рамка (~5 мм)",
+                subtitle = if (settings.addRegistrationMarks) {
+                    "Активно поле $borderMm мм для меток по середине коротких сторон ($activeDpi DPI)"
+                } else {
+                    "Свободное поле 5 мм при $activeDpi DPI"
+                },
+                checked = settings.whiteBorder || settings.addRegistrationMarks,
+                enabled = !settings.addRegistrationMarks,
+                onCheckedChange = onWhiteBorderChange
+            )
+        }
     }
 }
 
@@ -442,14 +748,14 @@ private fun StudioEmptyHeroCard(
                             .clip(RoundedCornerShape(28.dp))
                     )
                     Text(
-                        text = "Студия цианотипии",
+                        text = "Лист A4 для цианотипии",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = "Цифровые негативы на прозрачной плёнке A4",
+                        text = "Готовые негативы загружаются без автообработки",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White.copy(alpha = 0.86f),
                         textAlign = TextAlign.Center
@@ -469,11 +775,11 @@ private fun StudioEmptyHeroCard(
                 ) {
                     FeaturePill("1–4 фото", Modifier.weight(1f))
                     FeaturePill("$defaultDpi+ DPI", Modifier.weight(1f))
-                    FeaturePill("UV Dye Boost", Modifier.weight(1f))
+                    FeaturePill("Точки + зеркало", Modifier.weight(1f))
                 }
 
                 Text(
-                    text = "Разместите до 4 снимков на листе A4, задайте точные размеры в миллиметрах, выберите индивидуальный пресет для каждого фото и получите точные метки совмещения.",
+                    text = "Разместите готовые негативы на плёнке A4, задайте размеры в мм, откадрируйте, поставьте центрирующие точки и отзеркальте лист. Если нужно обработать обычное фото — откройте вкладку «Обработка».",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -489,7 +795,7 @@ private fun StudioEmptyHeroCard(
                     Icon(imageVector = Icons.Rounded.AddPhotoAlternate, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Выбрать первое фото",
+                        text = "Выбрать изображение",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -579,7 +885,6 @@ private fun CompactA4PreviewCard(
                         )
                     }
 
-                    // Thin indicator frame on currently selected slot
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val sel = state.slotOverlays.firstOrNull { it.slotIndex == state.selectedSlotIndex }
                         if (sel != null && state.photoCount > 1) {
@@ -605,7 +910,6 @@ private fun CompactA4PreviewCard(
                     }
                 }
 
-                // Floating pill inviting user into fullscreen A4 layout editor
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = PrussianDeep.copy(alpha = 0.88f),
@@ -677,6 +981,7 @@ private fun PhotoSlotsStrip(
     summaries: List<SlotSummary>,
     selectedIndex: Int,
     canAddMore: Boolean,
+    showPresetDots: Boolean,
     onSelectSlot: (Int) -> Unit,
     onAddPhoto: () -> Unit
 ) {
@@ -710,7 +1015,6 @@ private fun PhotoSlotsStrip(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
-                    // Top-left slot number badge
                     Surface(
                         shape = RoundedCornerShape(bottomEnd = 8.dp),
                         color = if (isSelected) SelectionBlue else PrussianDeep.copy(alpha = 0.80f),
@@ -724,18 +1028,19 @@ private fun PhotoSlotsStrip(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
-                    // Bottom-right preset color dot
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(5.dp)
-                            .size(12.dp)
-                            .clip(CircleShape)
-                            .background(Color.White)
-                            .padding(2.dp)
-                            .clip(CircleShape)
-                            .background(presetSwatchColor(summary.preset))
-                    )
+                    if (showPresetDots || summary.preset != PhotoPreset.ORIGINAL) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(5.dp)
+                                .size(12.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                                .padding(2.dp)
+                                .clip(CircleShape)
+                                .background(presetSwatchColor(summary.preset))
+                        )
+                    }
                 }
             }
         }
@@ -773,11 +1078,9 @@ private fun PhotoSlotsStrip(
 }
 
 @Composable
-private fun ActivePhotoStudioCard(
+private fun ActivePhotoLayoutCard(
     state: CyanotypeUiState,
     onOpenA4Editor: () -> Unit,
-    onPresetSelected: (PhotoPreset) -> Unit,
-    onApplyPresetToAll: (PhotoPreset) -> Unit,
     onApplyWidthMm: (Float) -> Unit,
     onApplyHeightMm: (Float) -> Unit,
     onRotate90: () -> Unit,
@@ -799,7 +1102,6 @@ private fun ActivePhotoStudioCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Title row with live mm badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -824,8 +1126,8 @@ private fun ActivePhotoStudioCard(
                         }
                     }
                     Text(
-                        text = "Фото $slotNum",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = "Размер и положение · Фото $slotNum",
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
@@ -846,50 +1148,12 @@ private fun ActivePhotoStudioCard(
                 }
             }
 
-            // Per-photo preset selector
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Пресет для фото $slotNum",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (state.photoCount > 1) {
-                        TextButton(
-                            onClick = { onApplyPresetToAll(state.selectedPreset) },
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DoneAll,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Ко всем", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-
-                PresetChipStrip(
-                    selectedPreset = state.selectedPreset,
-                    onPresetSelected = onPresetSelected
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            // Manual mm sizing with aspect ratio lock
             ManualSizeMmEditor(
                 sizeMm = sizeMm,
                 onApplyWidthMm = onApplyWidthMm,
                 onApplyHeightMm = onApplyHeightMm
             )
 
-            // Quick actions row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1052,7 +1316,6 @@ private fun ManualSizeMmEditor(
             }
         }
 
-        // Quick width presets in mm
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1092,9 +1355,9 @@ private fun ViewModeCard(
             }
         }
         val caption = when (selectedMode) {
-            ViewMode.NEGATIVE -> "Печатный лист: каждое фото выводится со своим пресетом и метками."
-            ViewMode.SIMULATION -> "Предпросмотр готового отпечатка в берлинской лазури (без зеркала)."
-            ViewMode.ORIGINAL -> "Исходные цветные снимки без обработки (для проверки кадра)."
+            ViewMode.NEGATIVE -> "Печатный лист: каждое фото выводится со своим выбранным пресетом."
+            ViewMode.SIMULATION -> "Предпросмотр отпечатка в берлинской лазури (без зеркала)."
+            ViewMode.ORIGINAL -> "Исходные снимки без обработки (для проверки кадра)."
         }
         Text(
             text = caption,
@@ -1255,6 +1518,8 @@ private fun FullscreenA4EditorDialog(
     onRemoveSlot: (Int) -> Unit,
     onReplaceSlot: () -> Unit,
     onSheetOrientationChange: (SheetOrientation) -> Unit,
+    onMirrorToggle: () -> Unit,
+    onMarksToggle: () -> Unit,
     onEditToolChange: (EditTool) -> Unit,
     onCanvasTransform: (Float, Float, Float) -> Unit,
     onTransformEnded: () -> Unit,
@@ -1267,8 +1532,6 @@ private fun FullscreenA4EditorDialog(
     onFrameWidthChange: (Float) -> Unit,
     onApplyWidthMm: (Float) -> Unit,
     onApplyHeightMm: (Float) -> Unit,
-    onPresetSelected: (PhotoPreset) -> Unit,
-    onApplyPresetToAll: (PhotoPreset) -> Unit,
     onCropAspectChange: (CropAspectPreset) -> Unit,
     onCropZoomChange: (Float) -> Unit,
     onResetSelectedCrop: () -> Unit
@@ -1301,16 +1564,12 @@ private fun FullscreenA4EditorDialog(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть редактор",
-                        tint = Color.White
-                    )
+                    Icon(Icons.Rounded.Close, contentDescription = "Закрыть редактор", tint = Color.White)
                 }
 
                 Column(
@@ -1318,19 +1577,33 @@ private fun FullscreenA4EditorDialog(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = "Редактор листа A4",
+                        text = "Лист A4",
                         color = Color.White,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "${state.sheetOrientation.widthMm.roundToInt()}×${state.sheetOrientation.heightMm.roundToInt()} мм · ${state.photoCount}/$MAX_PHOTO_SLOTS фото · ${state.effectiveDpi} DPI",
+                        text = "${state.sheetOrientation.widthMm.roundToInt()}×${state.sheetOrientation.heightMm.roundToInt()} мм · ${state.photoCount}/$MAX_PHOTO_SLOTS фото",
                         color = Color.White.copy(alpha = 0.72f),
                         style = MaterialTheme.typography.labelSmall
                     )
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onMirrorToggle) {
+                        Icon(
+                            imageVector = Icons.Rounded.Flip,
+                            contentDescription = "Отзеркалить лист по горизонтали",
+                            tint = if (state.settings.mirrorHorizontal) Color(0xFF64B5F6) else Color.White.copy(alpha = 0.78f)
+                        )
+                    }
+                    IconButton(onClick = onMarksToggle) {
+                        Icon(
+                            imageVector = Icons.Rounded.FilterCenterFocus,
+                            contentDescription = "Центрирующие точки",
+                            tint = if (state.settings.addRegistrationMarks) Color(0xFF64B5F6) else Color.White.copy(alpha = 0.78f)
+                        )
+                    }
                     IconButton(
                         onClick = {
                             val next = if (state.sheetOrientation == SheetOrientation.PORTRAIT) {
@@ -1341,11 +1614,7 @@ private fun FullscreenA4EditorDialog(
                             onSheetOrientationChange(next)
                         }
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ScreenRotation,
-                            contentDescription = "Повернуть лист A4",
-                            tint = Color.White
-                        )
+                        Icon(Icons.Rounded.ScreenRotation, contentDescription = "Повернуть лист A4", tint = Color.White)
                     }
                     Button(
                         onClick = onDismiss,
@@ -1361,8 +1630,7 @@ private fun FullscreenA4EditorDialog(
                 }
             }
 
-            // Huge centered A4 interactive canvas — BoxWithConstraints guarantees exact max fit
-            // for both portrait & landscape A4 and even when the keyboard is open!
+            // Huge centered A4 interactive canvas
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1420,7 +1688,6 @@ private fun FullscreenA4EditorDialog(
                         )
                     }
 
-                    // Overlay: selection borders, crop thirds grid, snap centerlines
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val w = size.width
                         val h = size.height
@@ -1485,7 +1752,6 @@ private fun FullscreenA4EditorDialog(
                         }
                     }
 
-                    // Number badges & live mm pill on selected photo
                     for (overlay in state.slotOverlays) {
                         val isSelected = overlay.slotIndex == state.selectedSlotIndex
                         val xDp = ((overlay.leftFrac * canvasSize.width) / density.density).dp + 4.dp
@@ -1518,7 +1784,7 @@ private fun FullscreenA4EditorDialog(
                 }
             }
 
-            // Bottom editor controls panel
+            // Bottom editor controls panel (layout/size/crop only — zero processing!)
             Surface(
                 shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
                 color = Color.White,
@@ -1531,7 +1797,6 @@ private fun FullscreenA4EditorDialog(
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Slot selector + quick layout chips
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1540,19 +1805,10 @@ private fun FullscreenA4EditorDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         state.slotSummaries.forEach { summary ->
-                            val isSelected = summary.slotIndex == state.selectedSlotIndex
                             FilterChip(
-                                selected = isSelected,
+                                selected = summary.slotIndex == state.selectedSlotIndex,
                                 onClick = { onSelectSlot(summary.slotIndex) },
-                                leadingIcon = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(presetSwatchColor(summary.preset))
-                                    )
-                                },
-                                label = { Text("${summary.slotIndex + 1}") }
+                                label = { Text("Фото ${summary.slotIndex + 1}") }
                             )
                         }
 
@@ -1560,10 +1816,8 @@ private fun FullscreenA4EditorDialog(
                             FilterChip(
                                 selected = false,
                                 onClick = onAddPhoto,
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                },
-                                label = { Text("Фото") }
+                                leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(16.dp)) },
+                                label = { Text("Добавить") }
                             )
                         }
 
@@ -1596,7 +1850,6 @@ private fun FullscreenA4EditorDialog(
                         }
                     }
 
-                    // 3-mode editor switcher
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         EditTool.entries.forEachIndexed { index, tool ->
                             SegmentedButton(
@@ -1625,11 +1878,6 @@ private fun FullscreenA4EditorDialog(
 
                     when (state.editTool) {
                         EditTool.POSITION -> {
-                            PresetChipStrip(
-                                selectedPreset = state.selectedPreset,
-                                onPresetSelected = onPresetSelected
-                            )
-
                             LabeledSlider(
                                 label = "Размер фото ${state.selectedSlotIndex + 1}",
                                 valueText = state.selectedSizeMm?.let {
@@ -1658,16 +1906,6 @@ private fun FullscreenA4EditorDialog(
                                 }
                                 OutlinedButton(onClick = onReplaceSlot, shape = RoundedCornerShape(10.dp)) {
                                     Text("Заменить")
-                                }
-                                if (state.photoCount > 1) {
-                                    OutlinedButton(
-                                        onClick = { onApplyPresetToAll(state.selectedPreset) },
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Icon(Icons.Rounded.DoneAll, null, Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Пресет всем")
-                                    }
                                 }
                                 OutlinedButton(
                                     onClick = { onRemoveSlot(state.selectedSlotIndex) },
@@ -1750,6 +1988,8 @@ private fun FullscreenA4EditorDialog(
 private fun TuningPanel(
     expanded: Boolean,
     settings: NegativeSettings,
+    selectedSlotNum: Int,
+    isSelectedOriginal: Boolean,
     onToggleExpanded: () -> Unit,
     onResetAuto: () -> Unit,
     onInkModeChange: (InkMode) -> Unit,
@@ -1760,14 +2000,8 @@ private fun TuningPanel(
     onContrastChange: (Float) -> Unit,
     onShadowLiftChange: (Float) -> Unit,
     onInvertChange: (Boolean) -> Unit,
-    onMirrorChange: (Boolean) -> Unit,
-    onWhiteBorderChange: (Boolean) -> Unit,
-    onRegistrationMarksChange: (Boolean) -> Unit,
     onMaxDensityChange: (Float) -> Unit
 ) {
-    val activeDpi = settings.printDpi.value
-    val borderMm = settings.effectiveBorderMm.roundToInt()
-
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -1821,10 +2055,25 @@ private fun TuningPanel(
                         .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (isSelectedOriginal) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Для фото $selectedSlotNum сейчас выбран «Оригинал» (без обработки). Выберите выше «Ч/Б», «Dye Boost», «Янтарный» или «Лазурь», чтобы применить ползунки.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     Text(
-                        text = "Профиль чернил по умолчанию (блокировка УФ)",
+                        text = "Базовый профиль чернил (блокировка УФ)",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1837,9 +2086,8 @@ private fun TuningPanel(
                     ) {
                         InkMode.entries.forEach { profile ->
                             val swatchColor = when (profile) {
-                                InkMode.DYE_BOOST -> DyeBoostSwatch
                                 InkMode.BW -> NeutralInkSwatch
-                                InkMode.UV_OLIVE -> OliveSwatch
+                                InkMode.DYE_BOOST -> DyeBoostSwatch
                                 InkMode.UV_AMBER -> AmberSwatch
                             }
                             FilterChip(
@@ -1868,7 +2116,7 @@ private fun TuningPanel(
 
                     ToggleRow(
                         title = "Авто-уровни (0,5%)",
-                        subtitle = "Применяются отдельно к каждому фото",
+                        subtitle = "Применяются отдельно к каждому обработанному фото",
                         checked = settings.autoLevels,
                         onCheckedChange = onAutoLevelsChange
                     )
@@ -1930,32 +2178,6 @@ private fun TuningPanel(
                         subtitle = "Обязательна для контактной печати",
                         checked = settings.invert,
                         onCheckedChange = onInvertChange
-                    )
-
-                    ToggleRow(
-                        title = "Зеркально по горизонтали",
-                        subtitle = "Зеркалится весь лист A4 (эмульсия к бумаге)",
-                        checked = settings.mirrorHorizontal,
-                        onCheckedChange = onMirrorChange
-                    )
-
-                    ToggleRow(
-                        title = "Метки фокусировки (у каждого фото)",
-                        subtitle = "Посередине коротких сторон впритык (рамка мин. 6 мм, $activeDpi DPI)",
-                        checked = settings.addRegistrationMarks,
-                        onCheckedChange = onRegistrationMarksChange
-                    )
-
-                    ToggleRow(
-                        title = "Белая рамка (~5 мм)",
-                        subtitle = if (settings.addRegistrationMarks) {
-                            "Активна рамка $borderMm мм для меток совмещения ($activeDpi DPI)"
-                        } else {
-                            "Свободное поле 5 мм при $activeDpi DPI"
-                        },
-                        checked = settings.whiteBorder || settings.addRegistrationMarks,
-                        enabled = !settings.addRegistrationMarks,
-                        onCheckedChange = onWhiteBorderChange
                     )
                 }
             }
@@ -2084,7 +2306,7 @@ private fun OhpPrintTipsCard() {
                     color = MaterialTheme.colorScheme.primary
                 )
             }
-            TipIconRow(Icons.Rounded.ColorLens, "Цветная печать (не Ч/Б!) — UV Dye Boost блокирует УФ жёлтым/оранжевым.")
+            TipIconRow(Icons.Rounded.ColorLens, "Цветная печать (не Ч/Б!) для плотного блокирования УФ водными чернилами.")
             TipIconRow(Icons.Rounded.HighQuality, "Бумага: «Глянцевая фотобумага» (не Плёнка!), высокое качество, выкл. быструю двунаправленную печать.")
             TipIconRow(Icons.Rounded.Layers, "Для макс. плотности напечатайте 2 копии и совместите по меткам на коротких сторонах каждого фото.")
             TipIconRow(Icons.Rounded.WbSunny, "Сушка 20–30 мин перед контактом с бумагой (эмульсия к эмульсии).")
